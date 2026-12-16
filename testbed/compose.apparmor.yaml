@@ -1,0 +1,6 @@
+# Added by tb when the container runtime confines containers with AppArmor (Ubuntu, Debian).
+# The default profile denies mount(2), which ceph-fuse needs inside the clients.
+services:
+  client1: { security_opt: ["apparmor=unconfined"] }
+  client2: { security_opt: ["apparmor=unconfined"] }
+  client3: { security_opt: ["apparmor=unconfined"] }

@@ -1,0 +1,28 @@
+{
+  "name": "11-evict-sole-writer",
+  "description": "the only writer, buffering, is cut off until evicted",
+  "harness": "run_trial",
+  "args": {
+    "fault": "partition",
+    "target": "client1",
+    "fault-at": 15,
+    "fault-dur": 75,
+    "tail": 20,
+    "session-timeout": 30,
+    "session-autoclose": 45,
+    "readers": "",
+    "paths": "fd",
+    "no-create": true
+  },
+  "repeat": 1,
+  "expect": {
+    "holds": [
+      "P4",
+      "P4-ack"
+    ],
+    "allow": [
+      "L"
+    ]
+  },
+  "note": "losing unflushed data on eviction is documented (eviction.rst), so L is allowed; P4-ack uses the lenient reading"
+}

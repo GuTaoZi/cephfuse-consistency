@@ -1,0 +1,55 @@
+{
+  "name": "08-lossy-network",
+  "description": "writer's network: 50 ms delay, 20 ms jitter, 5% loss",
+  "harness": "run_trial",
+  "args": {
+    "fault": "netem",
+    "target": "client1",
+    "delay-ms": 50,
+    "jitter-ms": 20,
+    "loss-pct": 5,
+    "fault-at": 10,
+    "fault-dur": 40,
+    "tail": 20,
+    "paths": "fd,reopen"
+  },
+  "repeat": 1,
+  "expect": {
+    "holds": [
+      "P1",
+      "P2",
+      "P3",
+      "L",
+      "P4",
+      "torn",
+      "phantom",
+      "unknown-version"
+    ],
+    "max_window_s": 1.0
+  },
+  "xfail": [
+    {
+      "images": [
+        "v19.2.7",
+        "v19.2.7-fence",
+        "v19.2.7-fix",
+        "v19.2.7-fix4"
+      ],
+      "reason": "result 1: kernel pages survive an Fc revoke, stale reads for up to a minute (fc-revoke)"
+    }
+  ],
+  "known": [
+    {
+      "images": [
+        "v19.2.7-all",
+        "v19.2.7-patched*"
+      ],
+      "allow": [
+        "P2",
+        "P3",
+        "L"
+      ],
+      "reason": "fc-revoke residual: the kernel page invalidation after an Fc revoke is asynchronous, so sub-second stale reads remain (3.2% of reads with no fault on v19.2.7-all, longest window 0.3 s; tracker #69761)"
+    }
+  ]
+}

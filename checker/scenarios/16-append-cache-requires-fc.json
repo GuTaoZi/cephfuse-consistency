@@ -1,0 +1,48 @@
+{
+  "name": "16-append-cache-requires-fc",
+  "description": "as 02, with fuse_cache_requires_fc: files this client may not cache are opened with direct I/O",
+  "harness": "run_trial",
+  "args": {
+    "fault": "none",
+    "duration": 60,
+    "writer-mode": "append",
+    "blocks": 1,
+    "writer-interval": 0.02,
+    "paths": "fd,reopen",
+    "no-create": true,
+    "extra-fuse-args": "--fuse_cache_requires_fc=true"
+  },
+  "repeat": 2,
+  "expect": {
+    "holds": [
+      "P1",
+      "phantom-zero-tail",
+      "unknown-version"
+    ],
+    "max_window_s": 1.0
+  },
+  "only_on": [
+    "v19.2.7-fix*",
+    "v19.2.7-all"
+  ],
+  "xfail": [
+    {
+      "images": [
+        "v19.2.7-fix*"
+      ],
+      "reason": "without fc-revoke the option barely helps: the writer reopens the file per write, the lock flips between SYNC and MIX and most reader opens still hold Fc (zero tails 3.8% -> 2.7% of reads on v19.2.7-fix4)"
+    }
+  ],
+  "known": [
+    {
+      "images": [
+        "v19.2.7-all"
+      ],
+      "allow": [
+        "phantom-zero-tail"
+      ],
+      "reason": "residual race: 0.18% of reads with the option, 0.10% without (scenario 02); fc-revoke, not the option, removes most of it"
+    }
+  ],
+  "note": "fuse_cache_requires_fc is not recommended: no gain over 02 on v19.2.7-all, and P3 0.05% of reads where 02 has none"
+}

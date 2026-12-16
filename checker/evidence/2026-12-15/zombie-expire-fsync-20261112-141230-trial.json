@@ -1,0 +1,15 @@
+{
+ "name": "zombie",
+ "mode": "expire",
+ "session_timeout": 30,
+ "session_autoclose": 30,
+ "blocklist_expire": 60,
+ "fault_at": 15,
+ "settle": 60,
+ "debug_client": 20,
+ "client_oc": true,
+ "fsync": true,
+ "kernel_clients": "",
+ "trial": "zombie-expire-fsync-20261112-141230",
+ "kernel": "6.18.51"
+}

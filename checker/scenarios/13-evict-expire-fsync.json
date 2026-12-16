@@ -1,0 +1,29 @@
+{
+  "name": "13-evict-expire-fsync",
+  "description": "as 09, but the evicted writer fsyncs every write",
+  "harness": "zombie",
+  "args": {
+    "mode": "expire",
+    "session-timeout": 30,
+    "session-autoclose": 30,
+    "blocklist-expire": 60,
+    "fsync": true
+  },
+  "repeat": 1,
+  "expect": {
+    "holds": [
+      "L",
+      "F",
+      "P4"
+    ]
+  },
+  "xfail": [
+    {
+      "images": [
+        "v19.2.7"
+      ],
+      "reason": "result 3: an evicted client's in-flight writes land after its blocklist entry expires (fence)"
+    }
+  ],
+  "note": "v19.2.7 fails F only: the stale write never returned (result 3)"
+}

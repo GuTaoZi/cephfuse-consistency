@@ -1,0 +1,45 @@
+diff --git a/src/client/Client.cc b/src/client/Client.cc
+index 588eb16..ef17c2d 100644
+--- a/src/client/Client.cc
++++ b/src/client/Client.cc
+@@ -11992,6 +11992,16 @@ int Client::_flush(Fh *f)
+     ldout(cct, 10) << __func__ << ": " << f << " on inode " << *in << " no async_err state" << dendl;
+   }
+ 
++  // close() reports the fate of the data it acknowledged: write it back now and wait,
++  // instead of starting writeback at release and dropping its result
++  if (err == 0 && (f->mode & CEPH_FILE_MODE_WR) &&
++      cct->_conf.get_val<bool>("client_flush_on_close")) {
++    err = _fsync(in, false);
++    if (err == 0)
++      err = f->take_async_err();
++    ldout(cct, 10) << __func__ << ": flush on close of " << *in << " = " << err << dendl;
++  }
++
+   return err;
+ }
+ 
+diff --git a/src/common/options/mds-client.yaml.in b/src/common/options/mds-client.yaml.in
+index 71d2bb7..dea1306 100644
+--- a/src/common/options/mds-client.yaml.in
++++ b/src/common/options/mds-client.yaml.in
+@@ -169,6 +169,19 @@ options:
+   services:
+   - mds_client
+   with_legacy: true
++- name: client_flush_on_close
++  type: bool
++  level: advanced
++  desc: close() writes back the file's buffered data and returns its result
++  long_desc: With buffered writes (client_oc), close() normally returns before the data
++    reaches the OSDs, and an error in writing it back (for example after the client is
++    evicted) reaches no caller. With this option, close() of a file opened for writing
++    waits until its data and metadata are written back, as fsync() does, and returns the
++    error if they could not be. While the cluster is unreachable, close() blocks instead
++    of acknowledging data that may be lost.
++  default: false
++  services:
++  - mds_client
+ - name: client_oc_size
+   type: size
+   level: advanced

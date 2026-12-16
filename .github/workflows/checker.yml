@@ -1,0 +1,39 @@
+name: checker
+
+on:
+  push:
+    branches: [main]
+    paths: ["checker/**", "docs/checker/**", ".github/workflows/checker.yml"]
+  pull_request:
+    paths: ["checker/**", "docs/checker/**"]
+
+jobs:
+  test:
+    # 24.04: setup-python has no 3.9 for ubuntu-latest (26.04), and 3.9 is the oldest supported
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.9", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: unit, soundness, completeness and metamorphic tests
+        working-directory: checker
+        run: python -m unittest discover -s tests -v
+      - name: install as a command
+        working-directory: checker
+        run: pip install . && fscheck --help > /dev/null
+      - name: recorded fix evidence (unpatched runs show each bug, patched runs do not)
+        working-directory: checker
+        run: |
+          fscheck expect evidence/2026-11-29/manifest.json
+          fscheck scenario judge scenarios/*.json --runs evidence/2026-11-29
+      - name: load test (200k operations, concurrent writers, pending writes)
+        run: |
+          fscheck gen /tmp/ok.jsonl --ops 200000 --objects 50 --clients 16 --multi-writer --pending 0.01
+          fscheck check /tmp/ok.jsonl --quiet --junit /tmp/ok.xml
+          fscheck gen /tmp/bad.jsonl --ops 200000 --objects 50 --clients 16 --stale 20 --lost 3 --phantom 5
+          if fscheck check /tmp/bad.jsonl --quiet; then echo "planted anomalies not found"; exit 1; fi

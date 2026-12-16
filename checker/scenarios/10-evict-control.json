@@ -1,0 +1,19 @@
+{
+  "name": "10-evict-control",
+  "description": "a writer is evicted and reconnects while still blocklisted",
+  "harness": "zombie",
+  "args": {
+    "mode": "control",
+    "session-timeout": 30,
+    "session-autoclose": 30,
+    "blocklist-expire": 60
+  },
+  "repeat": 1,
+  "expect": {
+    "holds": [
+      "L",
+      "F",
+      "P4"
+    ]
+  }
+}

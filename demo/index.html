@@ -1,0 +1,713 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ceph-fuse Bug Replay</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Carlito:wght@400;700&family=JetBrains+Mono:wght@400;600&display=swap">
+<style>
+/* Layout: a control strip over two columns. Left: the cluster (arrows light up as messages
+   go by) and the versions over time. Right, the largest: the swimlane timeline of the bug,
+   with the current step lit. Built for a 1920x1080 projector, and light only: a projector shows a
+   light page best, so the page does not follow the laptop's dark mode. */
+:root {
+  color-scheme: light;
+  --bg: #F6F6F2;
+  --panel: #FFFFFF;
+  --ink: #1C1F24;
+  --soft: #4A515B;
+  --quiet: #6B727C;
+  --line: #D8DBDF;
+  --accent: #1F5FAD;
+  --r1: #2F7D6D;
+  --r2: #7A5AA6;
+  --bug: #B3261E;
+  --bug-tint: #FBEAE7;
+  --band: #F5DAD5;
+  --cluster: #FAFAF7;
+  --lane: #F1F1EC;
+  --mix: #DCE6F3;
+  --hl: #E6EEF9;
+  --font: "Carlito", Calibri, "Segoe UI", Arial, sans-serif;
+  --mono: "JetBrains Mono", ui-monospace, Menlo, Consolas, monospace;
+}
+
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--font);
+  font-size: clamp(15px, 0.55vw + 8px, 19px);
+  line-height: 1.35;
+  padding-block: 16px 24px;
+  padding-inline: clamp(16px, 2vw, 32px);
+}
+button { font: inherit; color: inherit; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+
+.top { display: flex; flex-wrap: wrap; gap: 10px 32px; align-items: end; justify-content: space-between; }
+.eyebrow { margin: 0; font-size: 0.8em; letter-spacing: 0.08em; text-transform: uppercase; color: var(--quiet); }
+h1 { margin: 2px 0 2px; font-size: 1.8em; font-weight: 700; line-height: 1.1; text-wrap: balance; }
+.claim { margin: 0; font-weight: 700; max-width: 90ch; }
+.why { margin: 2px 0 0; color: var(--soft); max-width: 90ch; }
+
+.seg { display: inline-flex; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: var(--panel); }
+.seg button { border: 0; background: none; padding: 7px 14px; cursor: pointer; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button[aria-pressed="true"] { background: var(--ink); color: var(--bg); font-weight: 700; }
+
+.transport { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 14px; margin: 12px 0; }
+.btn { padding: 7px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); cursor: pointer; }
+.play { min-width: 7em; border-color: var(--ink); background: var(--ink); color: var(--bg); font-weight: 700; }
+.slowmo { border-color: var(--bug); background: var(--bug-tint); color: var(--bug); font-weight: 700; }
+.mode { float: right; text-transform: none; letter-spacing: 0; font-size: 1.15em; color: var(--accent); }
+.scrub { flex: 1 1 260px; min-width: 0; display: flex; align-items: center; gap: 12px; }
+.scrub input { flex: 1; min-width: 0; accent-color: var(--accent); }
+.clock { font-family: var(--mono); font-variant-numeric: tabular-nums; min-width: 9.5em; text-align: right; }
+kbd { font-family: var(--mono); font-size: 0.9em; border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; background: var(--panel); }
+
+.grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 16px; align-items: start; }
+.col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+@media (max-width: 1000px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+.panel { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 10px 16px 12px; min-width: 0; }
+.panel h2 { margin: 0 0 6px; font-size: 0.8em; letter-spacing: 0.08em; text-transform: uppercase; color: var(--quiet); font-weight: 700; }
+svg { display: block; width: 100%; height: auto; }
+#arch { max-height: 36vh; }
+#chart { max-height: 22vh; }
+#flow { max-height: 77vh; }
+svg text { font-family: var(--font); }
+
+.msg { margin: 6px 0 0; min-height: 2.7em; color: var(--soft); }
+.msg b { color: var(--ink); }
+.msg .t { font-family: var(--mono); color: var(--quiet); }
+.msg.bug, .msg.bug b { color: var(--bug); }
+.legend { display: flex; flex-wrap: wrap; gap: 2px 18px; margin: 4px 0 0; padding: 0; list-style: none; font-size: 0.85em; color: var(--soft); }
+.legend i { display: inline-block; width: 22px; height: 0; border-top: 3px solid; vertical-align: middle; margin-right: 6px; }
+.legend i.band { height: 12px; border: 0; background: var(--band); }
+.legend i.mix { height: 12px; border: 0; background: var(--mix); }
+
+.status { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 24px; margin: 8px 0 0; }
+.tally { display: contents; font-variant-numeric: tabular-nums; }
+.tally b { font-size: 1.2em; }
+.tally .bad { color: var(--bug); }
+.verdict { margin: 0; font-weight: 700; }
+.verdict.fail { color: var(--bug); }
+.verdict.pending { font-weight: 400; color: var(--quiet); }
+
+footer { margin-top: 14px; font-size: 0.8em; color: var(--quiet); max-width: 130ch; display: grid; gap: 4px; }
+footer p { margin: 0; }
+footer code { font-family: var(--mono); }
+.empty { padding: 40px 0; color: var(--soft); }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<header class="top">
+  <div>
+    <p class="eyebrow">CephFS consistency · replay of a recorded run</p>
+    <h1 id="title">ceph-fuse Bug Replay</h1>
+    <p class="claim" id="claim"></p>
+    <p class="why" id="why"></p>
+  </div>
+  <div class="seg" id="runs" role="group" aria-label="Build"></div>
+</header>
+
+<section class="transport" aria-label="Playback">
+  <button class="btn play" id="play" type="button">Play</button>
+  <div class="seg" id="speeds" role="group" aria-label="Speed"></div>
+  <button class="btn" id="prev" type="button" aria-label="Previous step">◀ Step</button>
+  <button class="btn" id="next" type="button" aria-label="Next step">Step ▶</button>
+  <button class="btn slowmo" id="slowmo" type="button">Walk through the bug</button>
+  <div class="scrub">
+    <input id="scrub" type="range" min="0" max="60" step="0.001" value="0" aria-label="Time in the run">
+    <output class="clock" id="clock" for="scrub">t = 0.000 s</output>
+  </div>
+</section>
+
+<main class="grid">
+  <div class="col">
+    <section class="panel" aria-labelledby="h-arch">
+      <h2 id="h-arch">The cluster at this moment</h2>
+      <svg id="arch" viewBox="0 0 760 420" role="img" aria-label="Writer, MDS, OSDs, and the reader with its kernel page cache and ceph-fuse ObjectCacher; an arrow lights up when a message goes along it"></svg>
+      <p class="msg" id="msg" aria-live="off"></p>
+    </section>
+    <section class="panel" aria-labelledby="h-chart">
+      <h2 id="h-chart">Versions over time</h2>
+      <svg id="chart" viewBox="0 0 760 260" role="img" aria-label="Newest version written, and the version each reader got, over the run"></svg>
+      <ul class="legend" id="legend"></ul>
+      <div class="status"><span class="tally" id="tally"></span><span class="verdict" id="verdict"></span></div>
+    </section>
+  </div>
+  <div class="col">
+    <section class="panel" aria-labelledby="h-flow">
+      <h2 id="h-flow">Timeline of the bug, one row per step <span class="mode" id="mode"></span></h2>
+      <svg id="flow" viewBox="0 0 760 600" role="img" aria-label="Swimlane timeline: writer, MDS lock, the reader's ceph-fuse and its kernel; the current step is lit"></svg>
+      <ul class="legend" id="flowlegend"></ul>
+    </section>
+  </div>
+</main>
+
+<footer>
+  <p><kbd>Space</kbd> play or pause · <kbd>←</kbd> <kbd>→</kbd> previous or next step · <kbd>Shift</kbd>+<kbd>←</kbd> <kbd>→</kbd> one second · <kbd>B</kbd> walk through the bug, each step held 4 s (<kbd>←</kbd> <kbd>→</kbd> step and pause there, <kbd>Space</kbd> goes on) · <kbd>1</kbd>–<kbd>3</kbd> speed · <kbd>R</kbd> restart · <kbd>E</kbd> end</p>
+  <p id="flowsrc"></p>
+  <p id="foot"></p>
+</footer>
+
+<script src="data/result1.js"></script>
+<script>
+"use strict";
+const SVGNS = "http://www.w3.org/2000/svg";
+const SPEEDS = [0.1, 0.5, 1];
+const HOLD = 0.08;                  // seconds of run time an arrow stays lit after a message
+const SCENARIOS = Object.values(window.REPLAY || {}).sort((a, b) => a.order - b.order);
+const S = { sc: null, run: null, P: null, t: 0, playing: false, speed: 1, last: 0, msgKey: -1, walk: null };
+const DWELL = 4000, MOVE = 600;    // walkthrough: ms each step is held, ms to move on to the next
+const $ = (id) => document.getElementById(id);
+
+// ---------- helpers ----------
+function upper(arr, x) {            // how many sorted values are <= x
+  let lo = 0, hi = arr.length;
+  while (lo < hi) { const m = (lo + hi) >> 1; if (arr[m] <= x) lo = m + 1; else hi = m; }
+  return lo;
+}
+function el(tag, attrs, text) {
+  const e = document.createElementNS(SVGNS, tag);
+  if (tag === "text" && !("fill" in attrs)) e.setAttribute("fill", "var(--ink)");   // colours are attributes only, so no CSS rule overrides them
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text !== undefined) e.textContent = text;
+  return e;
+}
+function esc(s) { return String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]); }
+function wrap(s, max) {             // greedy word wrap for SVG labels
+  const out = [];
+  let line = "";
+  for (const w of s.split(" ")) {
+    if (line && (line + " " + w).length > max) { out.push(line); line = w; } else line = line ? line + " " + w : w;
+  }
+  if (line) out.push(line);
+  return out;
+}
+function markers(svg, ids) {
+  const defs = svg.appendChild(el("defs", {}));
+  for (const [id, color] of ids) {
+    const m = el("marker", { id, viewBox: "0 0 10 10", refX: 9, refY: 5, markerUnits: "userSpaceOnUse", markerWidth: 13, markerHeight: 13, orient: "auto-start-reverse" });
+    m.appendChild(el("path", { d: "M0,0 L10,5 L0,10 z", fill: color }));
+    defs.appendChild(m);
+  }
+  return defs;
+}
+const readerColor = (i) => (i === 0 ? "var(--r1)" : "var(--r2)");
+const fill = (s, a) => s.replace(/\{(\w+)\}/g, (_, k) => (a[k] !== undefined ? a[k] : "?"));
+
+// ---------- the run, made ready for fast lookups ----------
+// The page follows one reader, the first to go stale (client2); the other reader behaves the same.
+function prepare(run) {
+  const acked = run.writes.filter((w) => w[2] !== null).sort((a, b) => a[2] - b[2]);
+  const ackT = acked.map((w) => w[2]);
+  const ackV = [];
+  let mx = 0;
+  for (const w of acked) { mx = Math.max(mx, w[0]); ackV.push(mx); }
+  const startT = run.writes.map((w) => w[1]);
+  const an = run.anchors || {};
+  const c = an.client && run.readers[an.client] ? an.client : Object.keys(run.readers).sort()[0];
+  const reads = run.readers[c].filter((r) => r[1] !== null).sort((x, y) => x[1] - y[1]);
+  const cum = [];
+  let n = 0;
+  for (const r of reads) { n += r[3]; cum.push(n); }
+  // the writer's open() just before the first stale read: the revoke the kernel kept its pages through
+  const first = run.bug ? reads.find((r) => r[3]) : null;
+  const j = first ? upper(startT, first[0]) - 1 : -1;
+  const R = { c, i: 0, reads, T: reads.map((r) => r[1]), cum,
+    stuckFrom: j >= 0 ? startT[j] : null, stuckV: first ? first[2] : null,
+    fill: run.bug && an.fill !== undefined ? an.fill : null };
+  const P = { acked, ackT, ackV, startT, readers: [R], t0: Math.min(0, ...startT, ...R.T), end: run.end };
+  P.newest = (t) => { const i = upper(ackT, t); return i ? ackV[i - 1] : 0; };
+  const a = Object.assign({ start: P.t0 }, an);
+  P.rowT = (run.flow.rows || []).map((r) => (r.at && a[r.at] !== undefined ? a[r.at] + (r.offset || 0) : null));
+  P.stepT = P.rowT.filter((x) => x !== null).sort((x, y) => x - y);
+  P.pulses = buildPulses(run, P);
+  P.pulseT = P.pulses.map((p) => p.t);
+  return P;
+}
+
+const writerName = (run, P) => (run.trial && run.trial.writer) || (P.acked[0] ? P.acked[0][3] : "writer");
+
+// What the reader's two caches hold, by the debug trial's rule applied to this run's calls: each
+// writer open() revokes Fc, and ceph-fuse empties its ObjectCacher and drops the kernel's pages; the
+// next read misses and refills both. The read that cached the stuck version (fill) went from the
+// OSDs straight to the kernel, so the ObjectCacher stays empty from it on, and from the next revoke
+// the kernel keeps its pages.
+function caches(P, R, t) {
+  const wi = upper(P.startT, t);
+  const open = wi ? P.startT[wi - 1] : null;
+  const k = upper(R.T, t);
+  const last = k ? R.reads[k - 1] : null;
+  const k0 = open === null ? 0 : upper(R.T, open);                           // reads back before that open
+  const refill = open === null ? last : (k0 < k ? R.reads[k0] : null);      // the first read since it
+  const stuck = R.stuckFrom !== null && t >= R.stuckFrom;
+  const dropped = { v: null, note: last ? "dropped by the revoke" : "" };
+  const kernel = stuck ? { v: R.stuckV, note: "kept: never dropped", bad: true } : refill ? { v: refill[2] } : dropped;
+  const oc = R.fill !== null && t >= R.fill
+    ? { v: null, note: stuck ? "so the revoke drops nothing" : "the read went past it", bad: stuck }
+    : refill ? { v: refill[2] } : dropped;
+  return { kernel, oc };
+}
+
+// Messages along the cluster's arrows. Their times are the clients' own calls; which cap
+// message each one carries follows the debug-logged trial (see the note under the page).
+function buildPulses(run, P) {
+  const out = [];
+  const wc = writerName(run, P), R = P.readers[0], c = R.c;
+  const bugAt = R.stuckFrom !== null ? R.stuckFrom - 1e-6 : Infinity;
+  for (const w of run.writes) {
+    const bug = w[1] >= bugAt;
+    out.push({ t: w[1], arrows: bug ? ["a-wm", "a-mc"] : ["a-wm", "a-mc", "a-ck"], bug,
+      text: bug ? `<b>${wc} open()</b> for v${w[0]}: the MDS revokes Fc; the ObjectCacher is empty, so ceph-fuse <b>keeps the kernel's pages</b>`
+                : `<b>${wc} open()</b> for v${w[0]}: the MDS revokes Fc; ceph-fuse empties its ObjectCacher and drops the kernel's pages` });
+    if (w[2] !== null) {
+      out.push({ t: w[2], arrows: ["a-wm", "a-wo", "a-mc"], bug: false,
+        text: `<b>${wc} close()</b> returned for v${w[0]}: the MDS grants Fc again` });
+    }
+  }
+  // a read that returned a new version missed the kernel's cache and went to the OSDs
+  let prev = null;
+  for (const r of R.reads) {
+    if (r[2] !== null && r[2] !== prev) {
+      const fill = R.fill !== null && Math.abs(r[0] - R.fill) < 1e-4;
+      out.push({ t: r[0], arrows: ["a-oc", "a-ck"], bug: false,
+        text: fill ? `<b>${c} read()</b> while the writer has the file open: with only Fr, v${r[2]} goes from the OSDs <b>straight to the kernel</b>; the ObjectCacher stays empty`
+                   : `<b>${c} read()</b>: kernel cache miss; ceph-fuse fetches v${r[2]} from the OSDs into its ObjectCacher and the kernel` });
+    }
+    prev = r[2];
+  }
+  const f = run.bug ? R.reads.find((r) => r[3]) : null;
+  if (f) {
+    out.push({ t: f[0], arrows: [], bug: true,
+      text: `<b>${c} read()</b> → v${f[2]}, answered by the kernel from its page cache; ceph-fuse never sees the read` });
+  }
+  return out.sort((x, y) => x.t - y.t);
+}
+
+// ---------- the cluster ----------
+function drawArch(run, P) {
+  const svg = $("arch");
+  svg.replaceChildren();
+  markers(svg, [["ah", "var(--quiet)"], ["ah-on", "var(--accent)"], ["ah-bug", "var(--bug)"]]);
+  const box = (x, y, w, h, extra) => svg.appendChild(el("rect", Object.assign({ x, y, width: w, height: h, rx: 10, fill: "var(--panel)", stroke: "var(--ink)", "stroke-width": 2 }, extra || {})));
+  const txt = (x, y, s, size, extra) => svg.appendChild(el("text", Object.assign({ x, y, "font-size": size }, extra || {}), s));
+  const arrow = (id, x1, y1, x2, y2) => svg.appendChild(el("line", { id, x1, y1, x2, y2, stroke: "var(--quiet)", "stroke-width": 2, "marker-end": "url(#ah)" }));
+  const group = (x, y, w, h) => svg.appendChild(el("rect", { x, y, width: w, height: h, rx: 14, fill: "var(--cluster)", stroke: "var(--quiet)", "stroke-width": 2, "stroke-dasharray": "8 6" }));
+
+  group(258, 8, 232, 404);
+  txt(374, 34, "CephFS cluster", 17, { "text-anchor": "middle", fill: "var(--soft)", "font-weight": 700 });
+  box(276, 52, 196, 118);
+  txt(374, 84, "MDS", 22, { "text-anchor": "middle", "font-weight": 700 });
+  txt(374, 112, "grants and revokes caps", 16, { "text-anchor": "middle", fill: "var(--soft)" });
+  txt(374, 136, "Fc = may keep a cached copy", 16, { "text-anchor": "middle", fill: "var(--soft)" });
+  box(276, 236, 196, 160);
+  txt(374, 268, "OSDs", 22, { "text-anchor": "middle", "font-weight": 700 });
+  txt(374, 294, "newest version written", 16, { "text-anchor": "middle", fill: "var(--soft)" });
+  txt(374, 350, "v0", 46, { id: "a-osd", "text-anchor": "middle", "font-weight": 700, fill: "var(--accent)" });
+  txt(374, 380, "close() returned", 15, { "text-anchor": "middle", fill: "var(--quiet)" });
+
+  box(12, 120, 202, 170);
+  txt(28, 152, writerName(run, P), 22, { "font-weight": 700 });
+  txt(28, 176, "writer", 16, { fill: "var(--soft)" });
+  txt(28, 206, "now writing", 16, { fill: "var(--soft)" });
+  txt(28, 256, "v0", 46, { id: "a-writing", "font-weight": 700, fill: "var(--accent)" });
+  txt(28, 280, "", 15, { id: "a-wnote", fill: "var(--quiet)" });
+  arrow("a-wm", 214, 150, 276, 150);
+  arrow("a-wo", 214, 270, 276, 270);
+  txt(236, 138, "caps", 15, { fill: "var(--quiet)", "text-anchor": "middle" });
+  txt(236, 258, "data", 15, { fill: "var(--quiet)", "text-anchor": "middle" });
+
+  // the reader: what its read() got, its kernel page cache (cache 1), ceph-fuse's ObjectCacher (cache 2)
+  const R = P.readers[0];
+  group(512, 8, 240, 404);
+  txt(526, 34, `${R.c} (reader)`, 18, { "font-weight": 700, fill: readerColor(0) });
+  txt(526, 64, "read() returned", 15, { fill: "var(--soft)" });
+  txt(526, 106, "–", 38, { id: "a-rv", "font-weight": 700 });
+  txt(616, 98, "", 15, { id: "a-rs", "font-weight": 700 });
+  box(526, 124, 214, 112, { id: "a-kbox" });
+  txt(540, 150, "kernel page cache", 16, { "font-weight": 700 });
+  txt(540, 196, "–", 34, { id: "a-kv", "font-weight": 700 });
+  txt(540, 222, "", 14, { id: "a-kn", fill: "var(--quiet)" });
+  box(526, 262, 214, 134, { id: "a-obox" });
+  txt(540, 288, "ceph-fuse ObjectCacher", 16, { "font-weight": 700 });
+  txt(540, 334, "–", 34, { id: "a-ov", "font-weight": 700 });
+  txt(540, 360, "", 14, { id: "a-on", fill: "var(--quiet)" });
+  arrow("a-mc", 472, 120, 526, 300);
+  arrow("a-oc", 472, 340, 526, 340);
+  arrow("a-ck", 633, 262, 633, 238);
+  txt(476, 112, "caps", 14, { fill: "var(--quiet)" });
+  txt(492, 330, "data", 14, { fill: "var(--quiet)", "text-anchor": "middle" });
+}
+
+function setCache(p, c) {
+  const v = $(`a-${p}v`), n = $(`a-${p}n`), b = $(`a-${p}box`);
+  v.textContent = c.v === null ? "empty" : "v" + c.v;
+  v.setAttribute("fill", c.bad ? "var(--bug)" : c.v === null ? "var(--quiet)" : "var(--ink)");
+  n.textContent = c.note || "";
+  n.setAttribute("fill", c.bad ? "var(--bug)" : "var(--quiet)");
+  b.setAttribute("stroke", c.bad ? "var(--bug)" : "var(--ink)");
+  b.setAttribute("stroke-width", c.bad ? 4 : 2);
+  b.setAttribute("fill", c.bad ? "var(--bug-tint)" : "var(--panel)");
+}
+
+function renderArch(P, t) {
+  const newest = P.newest(t);
+  $("a-osd").textContent = "v" + newest;
+  const wi = upper(P.startT, t);
+  const w = wi ? S.run.writes[wi - 1] : null;
+  $("a-writing").textContent = w ? "v" + w[0] : "–";
+  $("a-wnote").textContent = w ? (w[2] !== null && w[2] <= t ? "close() returned" : "open(), write(), close()") : "not started";
+  const R = P.readers[0];
+  const k = upper(R.T, t), r = k ? R.reads[k - 1] : null;
+  const rv = $("a-rv"), rs = $("a-rs");
+  if (r) {
+    const behind = newest - r[2];
+    rv.textContent = "v" + r[2];
+    rv.setAttribute("fill", r[3] ? "var(--bug)" : "var(--ink)");
+    rs.textContent = r[3] ? `stale: ${behind} behind` : "fresh";
+    rs.setAttribute("fill", r[3] ? "var(--bug)" : "var(--r1)");
+  } else { rv.textContent = "–"; rs.textContent = ""; }
+  const cs = caches(P, R, t);
+  setCache("k", cs.kernel);
+  setCache("o", cs.oc);
+  // light the arrows of the messages of the last HOLD seconds
+  const lit = new Map();
+  for (let j = upper(P.pulseT, t) - 1; j >= 0 && t - P.pulses[j].t < HOLD; j--) {
+    for (const id of P.pulses[j].arrows) if (!lit.has(id)) lit.set(id, P.pulses[j].bug);
+  }
+  for (const id of ["a-wm", "a-wo", "a-mc", "a-oc", "a-ck"]) {
+    const ln = $(id), on = lit.has(id), bug = on && lit.get(id);
+    ln.setAttribute("stroke", on ? (bug ? "var(--bug)" : "var(--accent)") : "var(--quiet)");
+    ln.setAttribute("stroke-width", on ? 5 : 2);
+    ln.setAttribute("marker-end", on ? (bug ? "url(#ah-bug)" : "url(#ah-on)") : "url(#ah)");
+  }
+  const j = upper(P.pulseT, t) - 1;
+  if (j !== S.msgKey) {
+    S.msgKey = j;
+    const m = $("msg");
+    if (j < 0) { m.innerHTML = ""; m.className = "msg"; }
+    else { const pl = P.pulses[j]; m.innerHTML = `<span class="t">${pl.t.toFixed(3)} s</span> · ${pl.text}`; m.className = "msg" + (pl.bug ? " bug" : ""); }
+  }
+}
+
+// ---------- the versions chart ----------
+function drawChart(run, P) {
+  const svg = $("chart");
+  svg.replaceChildren();
+  const W = 760, H = 260, L = 58, R = 16, T = 12, B = 38;
+  const vmax = Math.max(10, P.newest(Infinity), ...P.readers.flatMap((r) => r.reads.map((x) => x[2] || 0)));
+  const vstep = vmax > 200 ? 50 : vmax > 80 ? 20 : 10;
+  const vtop = Math.ceil(vmax / vstep) * vstep;
+  const x = (t) => L + (W - L - R) * (t - P.t0) / (P.end - P.t0);
+  const y = (v) => H - B - (H - T - B) * v / vtop;
+  P.x = x;
+  P.y = y;
+  for (let v = 0; v <= vtop; v += vstep) {
+    svg.appendChild(el("line", { x1: L, x2: W - R, y1: y(v), y2: y(v), stroke: "var(--line)", "stroke-width": 1 }));
+    svg.appendChild(el("text", { x: L - 8, y: y(v) + 5, "font-size": 15, "text-anchor": "end", fill: "var(--quiet)" }, "v" + v));
+  }
+  for (let s = Math.ceil(P.t0 / 10) * 10; s <= P.end; s += 10) {
+    svg.appendChild(el("line", { x1: x(s), x2: x(s), y1: H - B, y2: H - B + 6, stroke: "var(--quiet)", "stroke-width": 1 }));
+    svg.appendChild(el("text", { x: x(s), y: H - B + 22, "font-size": 15, "text-anchor": "middle", fill: "var(--quiet)" }, s + " s"));
+  }
+  const clip = el("clipPath", { id: "upto" });
+  clip.appendChild(el("rect", { id: "upto-r", x: 0, y: 0, width: x(P.end) + 2, height: H }));
+  svg.appendChild(el("defs", {})).appendChild(clip);
+  const g = svg.appendChild(el("g", { "clip-path": "url(#upto)" }));
+  for (const w of run.report.windows) {
+    g.appendChild(el("rect", { x: x(w.start), y: T, width: Math.max(1.5, x(w.start + w.dur_s) - x(w.start)), height: H - T - B, fill: "var(--band)" }));
+  }
+  let d = `M${x(P.t0)},${y(0)}`;
+  P.acked.forEach((w, i) => { d += `H${x(w[2])}V${y(P.ackV[i])}`; });
+  d += `H${x(P.end)}`;
+  g.appendChild(el("path", { d, fill: "none", stroke: "var(--accent)", "stroke-width": 3.5 }));
+  P.readers.forEach((R) => {
+    let p = "", s = "";
+    R.reads.forEach((r, k) => {
+      if (r[2] === null) return;
+      p += (p ? `H${x(r[1])}V${y(r[2])}` : `M${x(r[1])},${y(r[2])}`);
+      if (r[3]) s += `M${x(r[1])},${y(r[2])}H${x(k + 1 < R.reads.length ? R.reads[k + 1][1] : P.end)}`;
+    });
+    g.appendChild(el("path", { d: p, fill: "none", stroke: readerColor(R.i), "stroke-width": 2.5, "stroke-dasharray": R.i ? "7 5" : "none" }));
+    if (s) g.appendChild(el("path", { d: s, fill: "none", stroke: "var(--bug)", "stroke-width": 5, opacity: 0.85 }));
+  });
+  const big = run.report.windows.filter((w) => w.dur_s >= 5).sort((a, b) => b.dur_s - a.dur_s)[0];
+  if (big) {
+    g.appendChild(el("text", { x: Math.min(x(big.start) + 10, W - R - 300), y: T + 24, "font-size": 17, fill: "var(--bug)", "font-weight": 700 },
+      `stale ${big.dur_s.toFixed(1)} s${big.censored ? ", until the run ended" : ""}`));
+  }
+  svg.appendChild(el("line", { id: "head", x1: x(0), x2: x(0), y1: T - 6, y2: H - B, stroke: "var(--ink)", "stroke-width": 1.5 }));
+  svg.appendChild(el("text", { id: "c-w", x: 0, y: 0, "font-size": 17, "font-weight": 700, fill: "var(--accent)" }, ""));
+  P.readers.forEach((R) => svg.appendChild(el("text", { id: "c-r-" + R.i, x: 0, y: 0, "font-size": 17, "font-weight": 700, fill: readerColor(R.i) }, "")));
+  $("legend").innerHTML = `<li><i style="border-color:var(--accent)"></i>newest version written</li>` +
+    P.readers.map((R) => `<li><i style="border-color:${readerColor(R.i)};${R.i ? "border-top-style:dashed" : ""}"></i>${esc(R.c)} read()</li>`).join("") +
+    `<li><i style="border-color:var(--bug)"></i>stale read (fscheck: P2, P3)</li><li><i class="band"></i>stale window</li>`;
+}
+
+function renderChart(P, t) {
+  const W = 760;
+  const cx = Math.max(P.x(P.t0), Math.min(P.x(P.end), P.x(t)));
+  $("upto-r").setAttribute("width", cx + 1);
+  $("head").setAttribute("x1", cx);
+  $("head").setAttribute("x2", cx);
+  const nv = P.newest(t), lw = $("c-w");
+  lw.textContent = "v" + nv;
+  lw.setAttribute("x", Math.min(cx + 6, W - 60));
+  lw.setAttribute("y", P.y(nv) - 8);
+  P.readers.forEach((R) => {
+    const k = upper(R.T, t), r = k ? R.reads[k - 1] : null, lab = $("c-r-" + R.i);
+    lab.textContent = r && r[2] !== null ? `${R.c}: v${r[2]}` : "";
+    lab.setAttribute("x", Math.min(cx + 6, W - 130));
+    lab.setAttribute("y", r ? P.y(r[2]) - 8 - R.i * 20 : 0);   // readers on one version stack, not overlap
+    lab.setAttribute("fill", r && r[3] ? "var(--bug)" : readerColor(R.i));
+  });
+}
+
+// ---------- the swimlane timeline ----------
+function drawFlow(run, P) {
+  const svg = $("flow");
+  svg.replaceChildren();
+  const f = run.flow, rows = f.rows || [], a = run.anchors || {};
+  const W = 760, TW = 74, LW = (W - TW) / 4, HDR = 44, RH = 62;
+  const H = HDR + rows.length * RH + 4;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  markers(svg, [["fa", "var(--soft)"]]);
+  for (let i = 0; i < 4; i++) svg.appendChild(el("rect", { x: TW + i * LW + 3, y: 2, width: LW - 6, height: H - 4, rx: 8, fill: "var(--lane)" }));
+  svg.appendChild(el("text", { x: 6, y: 28, "font-size": 15, fill: "var(--quiet)" }, "time"));
+  (f.lanes || []).forEach((name, i) => {
+    svg.appendChild(el("text", { x: TW + i * LW + LW / 2, y: 28, "font-size": 17, "font-weight": 700, "text-anchor": "middle" }, fill(name, { client: a.client || "reader" })));
+  });
+  rows.forEach((row, k) => {
+    const y = HDR + k * RH;
+    const g = svg.appendChild(el("g", { id: "fr-" + k }));
+    g.appendChild(el("rect", { id: "fh-" + k, x: 1, y: y + 1, width: W - 2, height: RH - 2, rx: 8, fill: "none", stroke: "none", "stroke-width": 2.5 }));
+    if (row.mix) g.appendChild(el("rect", { x: TW + 3, y: y + 1, width: W - TW - 6, height: RH - 2, fill: "var(--mix)" }));
+    const T = P.rowT[k];
+    const label = T === null ? "" : row.at === "start" ? "before" : (row.offset ? `${T.toFixed(1)} s on` : `${T.toFixed(3)} s`);
+    const prev = k > 0 && rows[k - 1].at !== "start" ? P.rowT[k - 1] : null;
+    const gap = T !== null && prev !== null ? T - prev : null;     // how close the steps really are
+    g.appendChild(el("text", { id: "ft-" + k, x: 6, y: y + RH / 2 + (gap === null ? 5 : -2), "font-size": 15, fill: "var(--quiet)" }, label));
+    if (gap !== null) {
+      const ms = gap * 1000;
+      g.appendChild(el("text", { x: 6, y: y + RH / 2 + 17, "font-size": 13, fill: "var(--quiet)" },
+        ms < 1000 ? `+${ms.toFixed(ms < 10 ? 1 : 0)} ms` : `+${gap.toFixed(1)} s`));
+    }
+    row.cells.forEach((cell, i) => {
+      if (!cell) return;
+      const bug = cell.startsWith("!");
+      const text = fill(bug ? cell.slice(1) : cell, a);
+      const x0 = TW + i * LW + 9, bw = LW - 18;
+      g.appendChild(el("rect", { x: x0, y: y + 5, width: bw, height: RH - 10, rx: 8, fill: bug ? "var(--bug-tint)" : "var(--panel)", stroke: bug ? "var(--bug)" : "var(--quiet)", "stroke-width": bug ? 3 : 1.5 }));
+      const lines = wrap(text, 17);
+      const t0 = y + RH / 2 - (lines.length - 1) * 9 + 6;
+      const tx = g.appendChild(el("text", { x: x0 + bw / 2, y: t0, "font-size": 17, "text-anchor": "middle", fill: bug ? "var(--bug)" : "var(--ink)", "font-weight": bug ? 700 : 400 }));
+      lines.forEach((ln, q) => tx.appendChild(el("tspan", { x: x0 + bw / 2, dy: q ? 18 : 0 }, ln)));
+    });
+    for (const [s, d] of row.links || []) {
+      const yy = y + RH / 2;
+      const x1 = s < d ? TW + s * LW + LW - 9 : TW + s * LW + 9;
+      const x2 = s < d ? TW + d * LW + 9 : TW + d * LW + LW - 9;
+      g.appendChild(el("line", { x1, y1: yy, x2, y2: yy, stroke: "var(--soft)", "stroke-width": 2, "marker-end": "url(#fa)" }));
+    }
+  });
+  const mix = rows.some((r) => r.mix);
+  $("flowlegend").innerHTML = (P.stepT.length ? `<li><i style="border-color:var(--accent)"></i>the step at this moment</li>` : "") +
+    (mix ? `<li><i class="mix"></i>the lock is in MIX: no client may cache</li>` : "") +
+    `<li><i style="border-color:var(--bug)"></i>the bug</li>`;
+  $("flowsrc").textContent = run.flow_source || "";
+}
+
+function renderFlow(P, t) {
+  let now = -1;
+  P.rowT.forEach((T, k) => { if (T !== null && t >= T) now = k; });
+  P.rowT.forEach((T, k) => {
+    const g = $("fr-" + k), h = $("fh-" + k), lab = $("ft-" + k);
+    if (T === null) { g.setAttribute("opacity", 1); return; }   // a run without timed steps: all shown
+    const cur = k === now;
+    g.setAttribute("opacity", cur ? 1 : k < now ? 0.7 : 0.25);
+    h.setAttribute("fill", cur ? "var(--hl)" : "none");
+    h.setAttribute("stroke", cur ? "var(--accent)" : "none");
+    lab.setAttribute("fill", cur ? "var(--accent)" : "var(--quiet)");
+    lab.setAttribute("font-weight", cur ? 700 : 400);
+  });
+}
+
+// ---------- the checker's tally and verdict ----------
+function renderStatus(run, P, t) {
+  $("tally").innerHTML = P.readers.map((R) => {
+    const k = upper(R.T, t), bad = k ? R.cum[k - 1] : 0;
+    return `<span>${esc(R.c)}: <b class="${bad ? "bad" : ""}">${bad.toLocaleString()}</b> of ${k.toLocaleString()} reads stale</span>`;
+  }).join("");
+  const v = $("verdict"), rep = run.report;
+  if (t >= P.end) {
+    const lw = rep.windows.slice().sort((a, b) => b.dur_s - a.dur_s)[0];
+    v.textContent = `fscheck: ${rep.verdict === "fail" ? "fails" : "passes"}` +
+      (rep.violated.length ? ` · broken: ${rep.violated.join(", ")}` : "") +
+      (lw ? ` · longest stale window ${lw.dur_s.toFixed(lw.dur_s < 1 ? 3 : 1)} s` : "") +
+      (run.trial && run.trial.fault === "none" ? " · no fault injected" : "");
+    v.className = "verdict" + (rep.verdict === "fail" ? " fail" : "");
+  } else {
+    v.textContent = "fscheck's verdict shows at the end.";
+    v.className = "verdict pending";
+  }
+}
+
+// ---------- playback ----------
+function render() {
+  const P = S.P, t = S.t;
+  renderArch(P, t);
+  renderChart(P, t);
+  renderFlow(P, t);
+  renderStatus(S.run, P, t);
+  $("scrub").value = t;
+  $("clock").textContent = `t = ${t.toFixed(3)} s`;
+  const W = S.walk, a = S.run.anchors || {};
+  $("play").textContent = W ? (W.paused ? "Resume" : "Pause") : S.playing ? "Pause" : (t >= P.end ? "Replay" : "Play");
+  $("slowmo").textContent = W ? "Stop walkthrough" : "Walk through the bug";
+  $("mode").textContent = W ? `walkthrough: step ${W.k + 1} of ${W.stops.length}` +
+    (a.first_stale !== undefined ? ` · in the run, the whole bug takes ${Math.round((a.first_stale - a.stuck_open) * 1000)} ms` : "") : "";
+}
+function frame(ts) {
+  if (S.walk) walkTick(ts);
+  else if (S.playing) {
+    S.t = Math.min(S.P.end, S.t + (ts - S.last) / 1000 * S.speed);
+    if (S.t >= S.P.end) S.playing = false;
+    render();
+  }
+  S.last = ts;
+  requestAnimationFrame(frame);
+}
+function setSpeed(v) {
+  S.speed = v;
+  for (const b of $("speeds").children) b.setAttribute("aria-pressed", String(Number(b.dataset.v) === v));
+  render();
+}
+function toggle() {
+  const W = S.walk;
+  if (W) {                          // Space pauses and resumes the walkthrough
+    if (W.paused) { W.since = performance.now() - W.elapsed; W.paused = false; }
+    else { W.elapsed = performance.now() - W.since; W.paused = true; }
+    render();
+    return;
+  }
+  if (!S.playing && S.t >= S.P.end) S.t = S.P.t0;
+  S.playing = !S.playing;
+  render();
+}
+function seek(t) { S.t = Math.max(S.P.t0, Math.min(S.P.end, t)); render(); }
+function step(dir) {                // jump to the previous or next row of the timeline, paused
+  const W = S.walk;
+  if (W) {                          // during a walkthrough: move one step and stay there; Space resumes
+    W.k = Math.max(0, Math.min(W.stops.length - 1, W.k + dir));
+    Object.assign(W, { phase: "hold", since: performance.now(), paused: true, elapsed: 0 });
+    seek(W.stops[W.k]);
+    return;
+  }
+  S.playing = false;
+  const ts = S.P.stepT, eps = 0.0005;
+  if (!ts.length) { seek(S.t + dir); return; }
+  if (dir > 0) { const nx = ts.find((x) => x > S.t + eps); seek(nx !== undefined ? nx : S.P.end); }
+  else { const pv = ts.filter((x) => x < S.t - eps); seek(pv.length ? pv[pv.length - 1] : S.P.t0); }
+}
+// The bug's steps are milliseconds apart, too close to follow even at 0.1x. The walkthrough
+// holds each step for DWELL ms, then plays the run between it and the next over MOVE ms, so the
+// arrows of the messages in between still light up. The clock always shows the run's own time.
+function walkthrough() {
+  if (S.walk) { stopWalk(); render(); return; }
+  const a = S.run.anchors || {};
+  if (a.stuck_open === undefined || !S.P.stepT.length) return;
+  const stops = [a.stuck_open - 0.1, ...S.P.stepT.filter((x) => x >= a.stuck_open - 1e-9)];
+  S.playing = false;
+  S.walk = { stops, k: 0, phase: "hold", since: performance.now(), paused: false };
+  seek(stops[0]);
+}
+function stopWalk() { S.walk = null; }
+function walkTick(ts) {
+  const W = S.walk;
+  if (W.paused) return;
+  const dt = ts - W.since;
+  if (W.phase === "hold") {
+    if (dt < DWELL) return;
+    if (W.k + 1 >= W.stops.length) { stopWalk(); render(); return; }
+    Object.assign(W, { phase: "move", since: ts, from: W.stops[W.k], to: W.stops[W.k + 1] });
+    return;
+  }
+  const f = Math.min(1, dt / MOVE);
+  S.t = W.from + (W.to - W.from) * f;
+  if (f >= 1) Object.assign(W, { k: W.k + 1, phase: "hold", since: ts });
+  render();
+}
+
+function selectRun(id) {
+  S.run = S.sc.runs.find((r) => r.id === id) || S.sc.runs[0];
+  S.P = prepare(S.run);
+  S.msgKey = -2;
+  stopWalk();
+  for (const b of $("runs").children) b.setAttribute("aria-pressed", String(b.dataset.id === S.run.id));
+  drawArch(S.run, S.P);
+  drawChart(S.run, S.P);
+  drawFlow(S.run, S.P);
+  const sc = $("scrub");
+  sc.min = S.P.t0;
+  sc.max = S.P.end;
+  const timed = S.P.stepT.length > 0;
+  $("slowmo").hidden = !timed;
+  $("prev").hidden = !timed;
+  $("next").hidden = !timed;
+  const tr = S.run.trial || {};
+  $("foot").innerHTML = `${esc(S.run.note)} ${tr.ceph_tag ? "Ceph " + esc(tr.ceph_tag) + "." : ""} ` +
+    `Stale reads are the ones fscheck reports for this history; rebuild the data with <code>python3 demo/build.py</code>.`;
+  S.playing = false;
+  S.t = S.P.end;                     // open on the whole run; Play starts from the beginning
+  try { history.replaceState(null, "", "#" + S.sc.id + "." + S.run.id); } catch (e) { /* file:// or sandbox */ }
+  render();
+}
+
+function init() {
+  if (!SCENARIOS.length) { document.querySelector("main").innerHTML = '<p class="empty">No replay data. Run <code>python3 demo/build.py</code> first.</p>'; return; }
+  const [scId, runId, at] = (location.hash.slice(1) || "").split(".");   // #result1.unpatched.t3604 opens at 3.604 s; .walk starts the walkthrough
+  S.sc = SCENARIOS.find((s) => s.id === scId) || SCENARIOS[0];
+  $("title").textContent = S.sc.title;
+  $("claim").textContent = S.sc.claim;
+  $("why").textContent = S.sc.why || "";
+  $("runs").innerHTML = S.sc.runs.map((r) => `<button type="button" data-id="${esc(r.id)}">${esc(r.label)}</button>`).join("");
+  for (const b of $("runs").children) b.addEventListener("click", () => selectRun(b.dataset.id));
+  $("speeds").innerHTML = SPEEDS.map((v) => `<button type="button" data-v="${v}">${v}×</button>`).join("");
+  for (const b of $("speeds").children) b.addEventListener("click", () => setSpeed(Number(b.dataset.v)));
+  $("play").addEventListener("click", toggle);
+  $("prev").addEventListener("click", () => step(-1));
+  $("next").addEventListener("click", () => step(1));
+  $("slowmo").addEventListener("click", walkthrough);
+  $("scrub").addEventListener("input", (e) => { stopWalk(); S.playing = false; seek(Number(e.target.value)); });
+  // The shortcuts work wherever focus is, so a presenter can click a button and keep using keys.
+  document.addEventListener("keydown", (e) => {
+    if (e.metaKey || e.ctrlKey || e.altKey) return;
+    const k = e.key.toLowerCase();
+    if (k === " ") toggle();
+    else if (k === "arrowright") { if (e.shiftKey) { stopWalk(); seek(S.t + 1); } else step(1); }
+    else if (k === "arrowleft") { if (e.shiftKey) { stopWalk(); seek(S.t - 1); } else step(-1); }
+    else if (k === "b") walkthrough();
+    else if (k === "r") { stopWalk(); seek(S.P.t0); S.playing = true; render(); }
+    else if (k === "e") { stopWalk(); S.playing = false; seek(S.P.end); }
+    else if (k >= "1" && k <= String(SPEEDS.length)) setSpeed(SPEEDS[Number(k) - 1]);
+    else return;
+    e.preventDefault();
+  });
+  document.addEventListener("keyup", (e) => { if (e.key === " ") e.preventDefault(); });   // no second click on a focused button
+  selectRun(runId);
+  setSpeed(1);
+  const m = /^t(\d+)$/.exec(at || "");
+  if (m) seek(Number(m[1]) / 1000);
+  if (at === "walk") walkthrough();        // #result1.unpatched.walk starts the walkthrough
+  requestAnimationFrame((ts) => { S.last = ts; requestAnimationFrame(frame); });
+}
+init();
+</script>
+</body>
+</html>

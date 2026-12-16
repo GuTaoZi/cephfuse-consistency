@@ -1,0 +1,6 @@
+{"ev": "workload_start", "t": 1794510246465007951}
+{"ev": "fault_start", "t": 1794510261592928914, "id": 1, "kind": "partition", "target": "client2"}
+{"ev": "evicted", "t": 1794510296779040310}
+{"ev": "durable_write", "t": 1794510297175275743, "ok": true}
+{"ev": "blocklist_expired", "t": 1794510360885444775}
+{"ev": "fault_end", "t": 1794510360954089074, "id": 1}

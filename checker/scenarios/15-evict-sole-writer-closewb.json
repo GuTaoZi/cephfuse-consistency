@@ -1,0 +1,31 @@
+{
+  "name": "15-evict-sole-writer-closewb",
+  "description": "as 11, with client_flush_on_close: close() writes the data back and reports its fate",
+  "harness": "run_trial",
+  "args": {
+    "fault": "partition",
+    "target": "client1",
+    "fault-at": 15,
+    "fault-dur": 75,
+    "tail": 20,
+    "session-timeout": 30,
+    "session-autoclose": 45,
+    "readers": "",
+    "paths": "fd",
+    "no-create": true,
+    "extra-fuse-args": "--client_flush_on_close=true"
+  },
+  "repeat": 1,
+  "expect": {
+    "holds": [
+      "L",
+      "P4",
+      "P4-ack"
+    ]
+  },
+  "only_on": [
+    "v19.2.7-fix*",
+    "v19.2.7-all"
+  ],
+  "note": "needs a ceph-fuse with client_flush_on_close (testbed/patches/close-writeback); the release ceph-fuse rejects the option"
+}

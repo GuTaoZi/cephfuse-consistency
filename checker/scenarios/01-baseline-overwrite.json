@@ -1,0 +1,34 @@
+{
+  "name": "01-baseline-overwrite",
+  "description": "no fault; one writer overwrites, readers on two other clients",
+  "harness": "run_trial",
+  "args": {
+    "fault": "none",
+    "duration": 60,
+    "writer-mode": "overwrite",
+    "paths": "fd,reopen,mmap"
+  },
+  "repeat": 1,
+  "expect": {
+    "holds": [
+      "P1",
+      "P4",
+      "torn",
+      "phantom",
+      "unknown-version"
+    ],
+    "max_window_s": 1.0
+  },
+  "xfail": [
+    {
+      "images": [
+        "v19.2.7",
+        "v19.2.7-fence",
+        "v19.2.7-fix",
+        "v19.2.7-fix4"
+      ],
+      "reason": "result 1: kernel pages survive an Fc revoke, stale reads for up to a minute (fc-revoke)"
+    }
+  ],
+  "note": "P2/P3/L: v19.2.7 fails (result 1); with fc-revoke a sub-second residual remains (tracker #69761)"
+}

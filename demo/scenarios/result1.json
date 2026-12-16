@@ -1,0 +1,50 @@
+{
+  "id": "result1",
+  "order": 1,
+  "title": "Result 1: a reader stays on an old version",
+  "claim": "No fault injected, yet P2 and P3 break, and no call returns an error.",
+  "why": "Nobody would notice in production, so the system needs a checker inside it, watching for this while it runs.",
+  "breaks": ["P2", "P3"],
+  "runs": [
+    {
+      "id": "unpatched",
+      "label": "Ceph v19.2.7",
+      "history": "runs/result1-unpatched.jsonl.gz",
+      "extra": "runs/result1-unpatched.extra.json",
+      "paths": ["reopen"],
+      "bug": true,
+      "note": "Trial s3-f2-reopen-20261111-143541 (valinor1, kernel 6.18.51). client1 writes a new version every 0.2 s; client2 and client3 reopen the file and read it every 50 ms.",
+      "flow": {
+        "lanes": ["writer", "MDS lock", "{client} ceph-fuse", "{client} kernel"],
+        "rows": [
+          {"at": "start", "cells": ["open, write, close", "revoke Fc", "drop pages", "next read: new data"], "links": [[0, 1], [1, 2], [2, 3]]},
+          {"at": "stuck_open", "mix": true, "cells": ["open v{stuck}", "MIX: no caching", "drop pages", null], "links": [[0, 1], [1, 2]]},
+          {"at": "fill", "mix": true, "cells": [null, null, "read OSDs directly", "miss"], "links": [[3, 2]]},
+          {"at": "stuck_close", "cells": ["close", "SYNC: Fc back", "own cache empty", null], "links": [[0, 1], [1, 2]]},
+          {"at": "fill_res", "cells": [null, null, "return v{stuck}", "cache v{stuck}"], "links": [[2, 3]]},
+          {"at": "revoke", "cells": ["open v{need}", "revoke Fc", "!cache empty: no drop", "v{stuck} stays"], "links": [[0, 1], [1, 2]]},
+          {"at": "need_close", "cells": ["v{need} written", null, null, null]},
+          {"at": "first_stale", "cells": [null, null, null, "!read: v{stuck}"]},
+          {"at": "first_stale", "offset": 0.5, "cells": ["up to v{final}", "revoke each cycle", "no drop", "!stuck on v{stuck}"], "links": [[0, 1], [1, 2]]}
+        ]
+      },
+      "flow_source": "Rows sit at this run's calls: the writer's open() and close() of v17 and v18, and client2's reads (client3's happen at the same times). The lock states, the cap messages and what client2's two caches hold come from the debug-logged trial q4-d20-20261111-215341 (debug_client=20), where a reader got stuck exactly when its first read after the last invalidation was a direct OSD read, in 29 of 29 readers; this run was not debug-logged. Details: docs/analysis/result1-stale-page-cache.md."
+    },
+    {
+      "id": "patched",
+      "label": "Patched build",
+      "history": "../checker/evidence/2026-11-29/sc-01-baseline-overwrite-r1-20261129-023314.jsonl.gz",
+      "paths": ["reopen"],
+      "note": "Scenario 01 on v19.2.7-all, which includes the fc-revoke patch (v2k, kernel 7.0.0). A separate trial with the same writer and readers, so its timing differs; only its reopen reads are drawn.",
+      "flow": {
+        "lanes": ["writer", "MDS lock", "reader ceph-fuse", "reader kernel"],
+        "rows": [
+          {"cells": ["open", "revoke Fc", "always drop pages", null], "links": [[0, 1], [1, 2]]},
+          {"cells": [null, null, "read new version", "miss"], "links": [[3, 2]]},
+          {"cells": [null, null, null, "!at most 0.21 s old"]}
+        ]
+      },
+      "flow_source": "fc-revoke makes every Fc revoke drop the kernel's pages, whether or not ceph-fuse's own cache holds data. What remains is a scheduled invalidation that has not run yet (tracker #69761). Patch and measurements: testbed/patches/fc-revoke/README.md."
+    }
+  ]
+}

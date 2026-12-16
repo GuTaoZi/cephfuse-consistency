@@ -1,0 +1,32 @@
+diff --git a/src/client/Client.cc b/src/client/Client.cc
+index 588eb16..7cc9744 100644
+--- a/src/client/Client.cc
++++ b/src/client/Client.cc
+@@ -3004,6 +3004,17 @@ void Client::handle_osd_map(const MConstRef<MOSDMap>& m)
+     [&](const OSDMap& o) {
+       return o.is_blocklisted(myaddrs);
+     });
++  // The newest map alone misses a blocklisting whose entry was added and removed within the
++  // epochs of one message. Such a client was still evicted: abort, purge and cancel as below.
++  std::set<entity_addr_t> added;
++  objecter->consume_blocklist_events(&added);
++  for (auto a : myaddrs.v) {
++    a.set_type(entity_addr_t::TYPE_ANY);   // blocklist entries are TYPE_ANY
++    if (added.count(a)) {
++      ldout(cct, 1) << "blocklisted in an epoch since the last map, address " << a << dendl;
++      new_blocklist = true;
++    }
++  }
+   
+   if (new_blocklist && !blocklisted) {
+     auto epoch = objecter->with_osdmap([](const OSDMap &o){
+@@ -17621,6 +17632,9 @@ int StandaloneClient::init()
+ 
+   _pre_init();
+   objecter->init();
++  // record every blocklist addition, so that one added and removed within a single map
++  // message (a partition that outlasted the entry) is still seen by handle_osd_map()
++  objecter->enable_blocklist_events();
+ 
+   client_lock.lock();
+ 

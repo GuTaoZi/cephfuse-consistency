@@ -1,0 +1,256 @@
+diff -ruN a/src/client/Client.cc b/src/client/Client.cc
+--- a/src/client/Client.cc	2026-11-25 06:23:32.635711975 +0000
++++ b/src/client/Client.cc	2026-11-25 06:24:10.348140093 +0000
+@@ -3911,6 +3911,9 @@
+   retain &= ~revoking;
+   int dropping = cap->issued & ~retain;
+   int op = CEPH_CAP_OP_UPDATE;
++  // consistency monitor: did this cap implement Fc before this message?
++  const bool chk_had_fc = (cap->implemented & CEPH_CAP_FILE_CACHE) &&
++    !(held & CEPH_CAP_FILE_LAZYIO);  // LazyIO relaxes coherence on purpose
+ 
+   ldout(cct, 10) << __func__ << " " << *in
+ 	   << " mds." << session->mds_num << " seq " << cap->seq
+@@ -3945,6 +3948,10 @@
+     // Normal behaviour
+     cap->issued &= retain;
+     cap->implemented &= cap->issued | used;
++    // consistency monitor: the message below tells the MDS that Fc is gone
++    if (chk_had_fc && !(cap->implemented & CEPH_CAP_FILE_CACHE) &&
++        _chk_enabled())
++      _chk_on_fc_release(in);
+   }
+ 
+   snapid_t follows = 0;
+@@ -4452,9 +4459,12 @@
+   Client *client;
+   vinodeno_t ino;
+   int64_t offset, length;
++  vinodeno_t chk_vino;    // consistency monitor: real vino, for inode_map
++  uint64_t chk_gen;       // consistency monitor: fill generation covered
+ public:
+   C_Client_CacheInvalidate(Client *c, Inode *in, int64_t off, int64_t len) :
+-    client(c), offset(off), length(len) {
++    client(c), offset(off), length(len),
++    chk_vino(in->vino()), chk_gen(in->kc_fill_gen) {
+     if (client->use_faked_inos())
+       ino = vinodeno_t(in->faked_ino, CEPH_NOSNAP);
+     else
+@@ -4464,6 +4474,9 @@
+     // _async_invalidate takes the lock when it needs to, call this back from outside of lock.
+     ceph_assert(ceph_mutex_is_not_locked_by_me(client->client_lock));
+     client->_async_invalidate(ino, offset, length);
++    // consistency monitor: the kernel has now dropped the pages it held
++    if (offset == 0 && length == 0)
++      client->_chk_on_inval_done(chk_vino, chk_gen);
+   }
+ };
+ 
+@@ -4479,9 +4492,110 @@
+ 
+ void Client::_schedule_invalidate_callback(Inode *in, int64_t off, int64_t len) {
+ 
+-  if (ino_invalidate_cb)
++  if (ino_invalidate_cb) {
++    // consistency monitor: a full-file invalidation covers every fill so far
++    if (off == 0 && len == 0)
++      in->kc_inval_gen = in->kc_fill_gen;
+     // we queue the invalidate, which calls the callback and decrements the ref
+     async_ino_invalidator.queue(new C_Client_CacheInvalidate(this, in, off, len));
++  }
++}
++
++// ---------------------------------------------------------------------------
++// Consistency monitor (client_debug_consistency_monitor).
++//
++// Invariant: file data the kernel may serve from its page cache must stay
++// covered by a valid Fc. ceph-fuse cannot see reads the kernel answers from
++// its cache, so the monitor checks the two moments at which coverage ends:
++//   I1  the client releases Fc on an inode whose data it handed to the kernel
++//       since the last full invalidation it scheduled;
++//   I2  a session lease lapses while such an inode is still uncovered.
++// I1-async is logged when the invalidation was scheduled but had not yet run
++// when Fc was released (the window of tracker #69761).
++// The monitor only logs. It does not change what the client does.
++
++bool Client::_chk_enabled() const
++{
++  // Only ceph-fuse with the kernel page cache on: fuse_use_invalidate_cb
++  // registers ino_invalidate_cb and makes ceph-fuse open files with keep_cache.
++  return ino_invalidate_cb &&
++    cct->_conf.get_val<bool>("client_debug_consistency_monitor") &&
++    !cct->_conf.get_val<bool>("fuse_disable_pagecache");
++}
++
++void Client::_chk_note_fill(Inode *in, const char *what)
++{
++  ++in->kc_fill_gen;
++  int issued = in->caps_issued();
++  if (!(issued & (CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_LAZYIO))) {
++    ++in->kc_fills_without_fc;
++    ldout(cct, 5) << "consistency-monitor: fill without Fc (" << what << ") "
++                  << in->vino() << " fill_gen " << in->kc_fill_gen
++                  << " issued " << ccap_string(issued) << dendl;
++  }
++}
++
++void Client::_chk_on_fc_release(Inode *in)
++{
++  int implemented = 0;
++  in->caps_issued(&implemented);
++  if (implemented & CEPH_CAP_FILE_CACHE)
++    return;  // another MDS's cap still covers the kernel's pages
++
++  if (in->kc_fill_gen > in->kc_inval_gen) {
++    ++chk_i1_violations;
++    ldout(cct, 0) << "consistency-monitor: I1 violation: Fc released on "
++                  << in->vino() << " while the kernel may cache uncovered data"
++                  << " (fill_gen " << in->kc_fill_gen
++                  << ", last scheduled invalidation " << in->kc_inval_gen
++                  << ", fills without Fc " << in->kc_fills_without_fc
++                  << "); total I1 " << chk_i1_violations << dendl;
++  } else if (in->kc_fill_gen > in->kc_inval_done_gen) {
++    ++chk_i1_async;
++    ldout(cct, 1) << "consistency-monitor: I1-async: Fc released on "
++                  << in->vino() << " before its scheduled invalidation ran"
++                  << " (fill_gen " << in->kc_fill_gen
++                  << ", completed invalidation " << in->kc_inval_done_gen
++                  << "); total I1-async " << chk_i1_async << dendl;
++  }
++}
++
++void Client::_chk_on_inval_done(vinodeno_t vino, uint64_t gen)
++{
++  // Called from the invalidator thread after the kernel callback returned,
++  // without client_lock (C_Client_CacheInvalidate::finish).
++  std::scoped_lock l(client_lock);
++  auto it = inode_map.find(vino);
++  if (it == inode_map.end())
++    return;
++  Inode *in = it->second;
++  if (gen > in->kc_inval_done_gen)
++    in->kc_inval_done_gen = gen;
++}
++
++void Client::_chk_check_leases()
++{
++  utime_t now = ceph_clock_now();
++  for (auto &[mds, s] : mds_sessions) {
++    if (s->cap_ttl == utime_t() || now < s->cap_ttl)
++      continue;  // no lease yet, or still fresh
++    auto &checked = chk_lapse_checked[mds];
++    if (checked == s->cap_ttl)
++      continue;  // this lapse was already checked
++    checked = s->cap_ttl;
++    for (auto p = s->caps.begin(); !p.end(); ++p) {
++      Inode *in = &(*p)->inode;
++      if (in->kc_fill_gen > in->kc_inval_gen) {
++        ++chk_i2_violations;
++        ldout(cct, 0) << "consistency-monitor: I2 violation: lease of mds."
++                      << mds << " lapsed at " << s->cap_ttl
++                      << " while the kernel may cache uncovered data of "
++                      << in->vino() << " (fill_gen " << in->kc_fill_gen
++                      << ", last scheduled invalidation " << in->kc_inval_gen
++                      << "); total I2 " << chk_i2_violations << dendl;
++      }
++    }
++  }
+ }
+ 
+ void Client::_invalidate_inode_cache(Inode *in)
+@@ -7278,6 +7392,11 @@
+     _kick_stale_sessions();
+     last_auto_reconnect = now;
+   }
++
++  // consistency monitor: run last, after anything above that may have
++  // scheduled invalidations for a lapsed lease
++  if (_chk_enabled())
++    _chk_check_leases();
+ }
+ 
+ void Client::start_tick_thread()
+@@ -16003,6 +16122,9 @@
+   int r = _read(fh, off, len, bl);
+   ldout(cct, 3) << "ll_read " << fh << " " << off << "~" << len << " = " << r
+ 		<< dendl;
++  // consistency monitor: the reply goes into the kernel's page cache
++  if (r > 0 && !(fh->flags & O_DIRECT) && _chk_enabled())
++    _chk_note_fill(fh->inode.get(), "read");
+   return r;
+ }
+ 
+@@ -16151,6 +16273,9 @@
+   int r = _write(fh, off, len, std::move(bl));
+   ldout(cct, 3) << "ll_write " << fh << " " << off << "~" << len << " = " << r
+ 		<< dendl;
++  // consistency monitor: the kernel wrote this data through its page cache
++  if (r > 0 && !(fh->flags & O_DIRECT) && _chk_enabled())
++    _chk_note_fill(fh->inode.get(), "write");
+   return r;
+ }
+ 
+diff -ruN a/src/client/Client.h b/src/client/Client.h
+--- a/src/client/Client.h	2026-11-25 06:23:32.640934175 +0000
++++ b/src/client/Client.h	2026-11-25 06:24:10.340009995 +0000
+@@ -815,6 +815,17 @@
+   void _try_to_trim_inode(Inode *in, bool sched_inval);
+ 
+   void _schedule_invalidate_callback(Inode *in, int64_t off, int64_t len);
++
++  // Consistency monitor (client_debug_consistency_monitor); logs only.
++  bool _chk_enabled() const;
++  void _chk_note_fill(Inode *in, const char *what);
++  void _chk_on_fc_release(Inode *in);
++  void _chk_on_inval_done(vinodeno_t vino, uint64_t gen);
++  void _chk_check_leases();
++  uint64_t chk_i1_violations = 0;
++  uint64_t chk_i1_async = 0;
++  uint64_t chk_i2_violations = 0;
++  std::map<mds_rank_t, utime_t> chk_lapse_checked;  // cap_ttl already checked
+   void _invalidate_inode_cache(Inode *in);
+   void _invalidate_inode_cache(Inode *in, int64_t off, int64_t len);
+   void _async_invalidate(vinodeno_t ino, int64_t off, int64_t len);
+diff -ruN a/src/client/Inode.h b/src/client/Inode.h
+--- a/src/client/Inode.h	2026-11-25 06:23:32.645533561 +0000
++++ b/src/client/Inode.h	2026-11-25 06:24:10.339695040 +0000
+@@ -218,6 +218,17 @@
+   std::map<ceph_tid_t, int> flushing_cap_tids;
+   int shared_gen = 0;
+   int cache_gen = 0;
++
++  // Consistency monitor (client_debug_consistency_monitor). kc_fill_gen counts
++  // hand-offs of file data to the kernel page cache: FUSE read replies and
++  // write-through writes. kc_inval_gen and kc_inval_done_gen hold the fill
++  // generation covered by the last full-file invalidation that was scheduled,
++  // and that completed. The kernel may hold uncovered data while
++  // kc_fill_gen > kc_inval_gen.
++  uint64_t kc_fill_gen = 0;
++  uint64_t kc_inval_gen = 0;
++  uint64_t kc_inval_done_gen = 0;
++  uint64_t kc_fills_without_fc = 0;
+   int snap_caps = 0;
+   int snap_cap_refs = 0;
+   xlist<Inode*>::item delay_cap_item, dirty_cap_item, flushing_cap_item;
+diff -ruN a/src/common/options/mds-client.yaml.in b/src/common/options/mds-client.yaml.in
+--- a/src/common/options/mds-client.yaml.in	2026-11-25 06:23:32.650185840 +0000
++++ b/src/common/options/mds-client.yaml.in	2026-11-25 06:24:10.339490589 +0000
+@@ -245,6 +245,18 @@
+   fmt_desc: If set to ``true``, clients read data directly from OSDs instead
+     of using a local page cache.
+   with_legacy: true
++- name: client_debug_consistency_monitor
++  type: bool
++  level: dev
++  default: false
++  services:
++  - mds_client
++  desc: log violations of the kernel page cache coverage invariants (I1, I2)
++  long_desc: ceph-fuse only, with the kernel page cache on (fuse_use_invalidate_cb
++    true, fuse_disable_pagecache false). I1 is logged when the client releases Fc
++    on an inode whose data it handed to the kernel since the last invalidation it
++    scheduled. I2 is logged when a session lease lapses while such an inode is
++    still uncovered. The monitor only logs; it changes no behaviour.
+ - name: client_debug_inject_tick_delay
+   type: secs
+   level: dev

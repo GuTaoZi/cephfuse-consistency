@@ -1,0 +1,20 @@
+cff-version: 1.2.0
+message: "If you use this code or data, please cite the report."
+title: "Measuring Client-Observable Consistency of Distributed Userspace File Systems"
+type: software
+authors:
+  - family-names: Lim
+    given-names: Sooyoung
+    affiliation: Northeastern University
+  - family-names: Fan
+    given-names: Site
+    affiliation: Northeastern University
+date-released: 2026-12-16
+license: MIT
+keywords:
+  - distributed file systems
+  - consistency checking
+  - cache coherency
+  - fault injection
+  - CephFS
+  - FUSE

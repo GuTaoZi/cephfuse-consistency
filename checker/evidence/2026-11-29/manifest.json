@@ -1,0 +1,32 @@
+{
+  "about": "Fix verification of 2026-11-29 (docs/results/2026-11-29/fixes.md). Each case names recorded histories in this directory (normalized, gzip) and what fscheck must report for them: the unpatched runs must show the bug, the patched runs must not. Run: python3 -m fscheck expect checker/evidence/2026-11-29/manifest.json; the scenario verdicts: python3 -m fscheck scenario judge checker/scenarios/*.json --runs checker/evidence/2026-11-29 Cases named 'route 2' are runs judged from ceph-fuse's own record (testbed/patches/recorder) instead of the test programs' logs.",
+  "bases": ["."],
+  "cases": [
+    {"case": "3 unpatched: expire", "bug": 3, "runs": "zombie-expire-2026111*", "violates": ["L", "F", "P4"]},
+    {"case": "3 unpatched: fsync", "bug": 3, "runs": "zombie-expire-fsync-*", "violates": ["F"], "holds": ["L", "P4"]},
+    {"case": "3 unpatched: no oc", "bug": 3, "runs": "zombie-expire-nooc-*", "violates": ["F"], "holds": ["L", "P4"]},
+    {"case": "3 fence: expire", "bug": 3, "runs": "sc-09-evict-expire-*", "holds": ["L", "F", "P4"]},
+    {"case": "3 fence: fsync", "bug": 3, "runs": "sc-13-evict-expire-fsync-*", "holds": ["L", "F", "P4"]},
+    {"case": "3 fence: no oc", "bug": 3, "runs": "sc-14-evict-expire-nooc-*", "holds": ["L", "F", "P4"]},
+    {"case": "3 control", "bug": 3, "runs": "sc-10-evict-control-*", "holds": ["L", "F", "P4"]},
+    {"case": "3 kernel client: open", "bug": 3, "runs": "sc-17-evict-expire-kclient-*", "violates": ["F"]},
+    {"case": "4 unpatched", "bug": 4, "runs": "s3-f4-evict-*", "violates": ["L"], "holds": ["P4"]},
+    {"case": "4 option off", "bug": 4, "runs": "sc-11-evict-sole-writer-r*", "violates": ["L"], "holds": ["P4"]},
+    {"case": "4 flush on close", "bug": 4, "runs": "sc-15-evict-sole-writer-closewb-*", "holds": ["L", "P4", "P4-ack", "lost-acked"]},
+    {"case": "4 fsync", "bug": 4, "runs": "sc-12-evict-sole-writer-fsync-*", "holds": ["L", "P4", "P4-ack"]},
+    {"case": "5 no read-retry (fix4)", "bug": 5, "runs": "sc-02-baseline-append-r1-20261129-022720.jsonl.gz", "violates": ["phantom-misplaced"]},
+    {"case": "5 read-retry (all)", "bug": 5, "runs": "sc-02-baseline-append-r1-20261129-0235*", "holds": ["phantom-misplaced"]},
+    {"case": "1 fc-revoke (all): window", "bug": 1, "runs": "sc-01-baseline-overwrite-*", "holds": ["P1", "P4", "torn", "phantom"], "max_window_s": 1.0},
+    {"case": "2 stale-lease (all): window", "bug": 2, "runs": "sc-04-partition-long-*", "holds": ["P1", "P4", "phantom"], "max_window_s": 1.0},
+    {"case": "7 frozen ceph-fuse: open", "bug": 7, "runs": "sc-07-reader-frozen-*", "min_window_s": 5.0},
+    {"case": "6 no fc-revoke (fix4)", "bug": 6, "runs": "sc-02-baseline-append-r1-20261129-022720.jsonl.gz", "violates": ["phantom-zero-tail"]},
+    {"case": "6 option without fc-revoke (fix4)", "bug": 6, "runs": "sc-16-append-cache-requires-fc-r?-20261129-02*", "violates": ["phantom-zero-tail"]},
+    {"case": "6 hold-open writer (all)", "bug": 6, "runs": "sc-18-append-hold-open-r1-20261129-033722.jsonl.gz", "holds": ["phantom-zero-tail", "P1"]},
+    {"case": "6 option regresses P1 (all)", "bug": 6, "runs": "sc-19-append-hold-open-cache-requires-fc-*", "violates": ["P1"], "holds": ["phantom-zero-tail"]},
+    {"case": "6 fc-revoke only (patched)", "bug": 6, "runs": "sc-02-baseline-append-r1-20261129-143636.jsonl.gz", "violates": ["phantom-misplaced"]},
+    {"case": "route 2: 3 unpatched", "bug": 3, "runs": "rec2-rec-09-*-recorder.jsonl.gz", "violates": ["L", "F", "P4"]},
+    {"case": "route 2: 3 fence", "bug": 3, "runs": "rec2-all-rec-09-*-recorder.jsonl.gz", "holds": ["L", "F", "P4"]},
+    {"case": "route 2: 4 unpatched", "bug": 4, "runs": "rec2-rec-11-*-recorder.jsonl.gz", "violates": ["L"], "holds": ["P4", "P4-ack"]},
+    {"case": "route 2: 4 flush on close", "bug": 4, "runs": "rec2-all-rec-11-*-recorder.jsonl.gz", "holds": ["L", "P4", "P4-ack", "lost-acked"]}
+  ]
+}

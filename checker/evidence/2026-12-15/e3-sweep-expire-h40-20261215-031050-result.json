@@ -1,0 +1,11 @@
+{
+ "mode": "expire",
+ "v_final": 149,
+ "kind": "ok",
+ "client2_last_acked": 149,
+ "zombie_overwrite": true,
+ "heal_after": 40.0,
+ "blocklisted_at_heal": true,
+ "heal_minus_expiry_s": -17.61,
+ "blocklist_after": ""
+}

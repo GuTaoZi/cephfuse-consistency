@@ -1,0 +1,8 @@
+{
+ "mode": "control",
+ "v_final": 1000000,
+ "kind": "ok",
+ "client2_last_acked": 149,
+ "zombie_overwrite": false,
+ "blocklist_after": ""
+}

@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+out/
+
+# testbed: trial output, machine-local runtime setup and pinned tools
+testbed/runs/
+testbed/env.local.sh
+testbed/.tools/

@@ -1,0 +1,41 @@
+{
+  "name": "07-reader-frozen",
+  "description": "the reader's ceph-fuse is stopped (SIGSTOP) past session_timeout",
+  "harness": "run_trial",
+  "args": {
+    "fault": "stop-daemon",
+    "target": "client2",
+    "fault-at": 15,
+    "fault-dur": 45,
+    "tail": 30,
+    "session-timeout": 30,
+    "paths": "fd,reopen"
+  },
+  "repeat": 1,
+  "expect": {
+    "holds": [
+      "P1",
+      "P4",
+      "phantom"
+    ],
+    "max_window_s": 1.0
+  },
+  "xfail": [
+    {
+      "images": [
+        "v19.2.7",
+        "v19.2.7-fence",
+        "v19.2.7-fix",
+        "v19.2.7-fix4"
+      ],
+      "reason": "result 1: kernel pages survive an Fc revoke, stale reads for up to a minute (fc-revoke); and past the cap lease in long partitions (stale-lease)"
+    },
+    {
+      "images": [
+        "*"
+      ],
+      "reason": "frozen ceph-fuse: the kernel serves cached pages without the daemon, and the daemon that would drop them is stopped, so after the MDS times the session out (others write again) the reader's fd stays stale until ceph-fuse resumes: 12.6 s on v19.2.7-all (45 s stop, session_timeout 30 s). libfuse 2.9 offers no per-read revalidation (auto_inval_data); page cache off avoids it"
+    }
+  ],
+  "note": "found 2026-11-29 on v19.2.7-all: fd window 47.6-60.2 s, ends when ceph-fuse resumes"
+}

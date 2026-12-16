@@ -1,0 +1,31 @@
+# Containerized tools: run tb and the harness with nothing installed but Docker. Run from testbed/:
+#
+#   docker compose -f compose.toolbox.yaml run --rm tb up            # your own cluster, cephfuse-<you>
+#   docker compose -f compose.toolbox.yaml run --rm tb trial --name t1 --fault none --duration 60 --paths reopen,stat --no-create
+#   docker compose -f compose.toolbox.yaml run --rm tb props runs/<you>/t1-*
+#   docker compose -f compose.toolbox.yaml run --rm tb env            # your project, subnet and runs folder
+#
+# Each login name gets its own cluster (cephfuse-<user>), its own /24 and its own runs/<user>/, so
+# several people can run tests at the same time, even from one shared checkout. A shorter form:
+#   alias tbx='docker compose -f compose.toolbox.yaml run --rm tb'
+# Overrides: TBX_PROJECT, TBX_NET, TBX_CEPH_TAG (e.g. TBX_CEPH_TAG=v20.2.5).
+# Rootless podman: export DOCKER_SOCK=$XDG_RUNTIME_DIR/podman/podman.sock (and point DOCKER_HOST at it).
+name: tbx-${USER:-user}
+services:
+  tb:
+    build: ./toolbox
+    image: cephfuse-testbed/toolbox:1
+    network_mode: none         # it only talks to the Docker socket
+    volumes:
+      - ${DOCKER_SOCK:-/var/run/docker.sock}:/var/run/docker.sock
+      - ${PWD}:${PWD}            # same path inside, so compose bind mounts resolve on the host
+    working_dir: ${PWD}
+    environment:
+      TB_USER: ${USER:-user}
+      TB_WORKDIR: ${PWD}
+      # Overrides use TBX_* names: compose reads testbed/.env for interpolation, and .env sets TB_PROJECT
+      # and TB_NET to the default (shared) cluster, which must not leak in here.
+      TB_PROJECT: ${TBX_PROJECT:-}
+      TB_NET: ${TBX_NET:-}
+      CEPH_TAG: ${TBX_CEPH_TAG:-}
+      DOCKER_HOST: unix:///var/run/docker.sock

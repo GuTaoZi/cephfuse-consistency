@@ -1,0 +1,15 @@
+{
+ "name": "zombie",
+ "mode": "control",
+ "session_timeout": 30,
+ "session_autoclose": 30,
+ "blocklist_expire": 60,
+ "fault_at": 15,
+ "settle": 60,
+ "debug_client": 10,
+ "client_oc": true,
+ "fsync": false,
+ "kernel_clients": "",
+ "trial": "zombie-control-20261118-125644",
+ "kernel": "6.18.51"
+}

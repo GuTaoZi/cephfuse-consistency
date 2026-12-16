@@ -1,0 +1,346 @@
+#!/usr/bin/env bash
+# tb — deploy and maintain the CephFS + ceph-fuse testbed (1 MON, 1 MGR, 3 OSD, 2 MDS, 3 clients).
+# Run `./tb help` for the command list. Configuration lives in .env next to this script;
+# shell variables override it (e.g. `TB_PROJECT=cephtb2 TB_NET=172.31.0 ./tb up`).
+set -euo pipefail
+
+TB_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# Optional machine-local setup (e.g. rootless podman exposing a Docker API). Not committed.
+if [ -f "$TB_DIR/env.local.sh" ] && [ -z "${TB_TOOLBOX:-}" ]; then   # the toolbox brings its own runtime
+  # shellcheck source=/dev/null
+  source "$TB_DIR/env.local.sh"
+fi
+
+# ---------------------------------------------------------------- configuration
+load_env() {
+  local line key val
+  [ -f "$TB_DIR/.env" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ $line =~ ^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*)=([^#]*) ]] || continue
+    key=${BASH_REMATCH[1]}
+    val=${BASH_REMATCH[2]}
+    val=${val%"${val##*[![:space:]]}"}          # strip trailing whitespace
+    if [ -z "${!key+x}" ]; then export "$key=$val"; fi
+  done <"$TB_DIR/.env"
+}
+load_env
+: "${CEPH_TAG:=v19.2.7}" "${TB_PROJECT:=cephfuse}" "${TB_NET:=172.30.0}" "${TB_WAIT_TIMEOUT:=300}"
+# Trial output (bind-mounted at /runs in the clients). Several users can share one checkout by giving
+# each their own TB_RUNS_DIR (the toolbox does: runs/<user>). Made absolute for compose.
+TB_RUNS_DIR=${TB_RUNS_DIR:-$TB_DIR/runs}
+case $TB_RUNS_DIR in /*) ;; *) TB_RUNS_DIR=$TB_DIR/$TB_RUNS_DIR ;; esac
+export CEPH_TAG TB_PROJECT TB_NET TB_RUNS_DIR
+
+MONS=(mon); MGRS=(mgr); OSDS=(osd0 osd1 osd2); MDSS=(mds-a mds-b); CLIENTS=(client1 client2 client3)
+SERVICES=("${MONS[@]}" "${MGRS[@]}" "${OSDS[@]}" "${MDSS[@]}" "${CLIENTS[@]}")
+
+# ---------------------------------------------------------------- helpers
+die()  { echo "tb: $*" >&2; exit 1; }
+info() { echo "tb: $*" >&2; }
+ok()   { printf '  \033[32mok\033[0m    %s\n' "$*"; }
+warn() { printf '  \033[33mwarn\033[0m  %s\n' "$*"; }
+bad()  { printf '  \033[31mfail\033[0m  %s\n' "$*"; }
+
+find_compose() {
+  if docker compose version >/dev/null 2>&1; then COMPOSE=(docker compose)
+  elif command -v docker-compose >/dev/null 2>&1; then COMPOSE=(docker-compose)
+  else die "neither 'docker compose' nor 'docker-compose' found (run ./tb doctor)"; fi
+}
+# AppArmor (Ubuntu, Debian) denies mount(2) in containers; clients then run unconfined.
+apparmor_confined() { docker info --format '{{.SecurityOptions}}' 2>/dev/null | grep -q 'name=apparmor'; }
+dc() {
+  find_compose
+  local files=(-f "$TB_DIR/compose.yaml")
+  if apparmor_confined; then files+=(-f "$TB_DIR/compose.apparmor.yaml"); fi
+  "${COMPOSE[@]}" -p "$TB_PROJECT" "${files[@]}" --env-file "$TB_DIR/.env" "$@"
+}
+
+cname() { echo "${TB_PROJECT}-$1-1"; }
+is_service() { local s; for s in "${SERVICES[@]}"; do [ "$s" = "$1" ] && return 0; done; return 1; }
+need_service() { is_service "$1" || die "unknown service '$1' (one of: ${SERVICES[*]})"; }
+is_client() { [[ $1 == client[0-9]* ]]; }
+cexec() { local s=$1; shift; docker exec "$(cname "$s")" "$@"; }
+ceph_() { docker exec "$(cname mon)" ceph "$@"; }
+state() { docker inspect -f '{{.State.Status}}' "$(cname "$1")" 2>/dev/null || echo missing; }
+
+ip_of() {
+  case $1 in
+    mon) echo "$TB_NET.10" ;; mgr) echo "$TB_NET.11" ;;
+    osd0) echo "$TB_NET.20" ;; osd1) echo "$TB_NET.21" ;; osd2) echo "$TB_NET.22" ;;
+    mds-a) echo "$TB_NET.30" ;; mds-b) echo "$TB_NET.31" ;;
+    client1) echo "$TB_NET.101" ;; client2) echo "$TB_NET.102" ;; client3) echo "$TB_NET.103" ;;
+    *) return 1 ;;
+  esac
+}
+# Peer set for partition/netem: all | mon | mgr | osd | mds | <service>
+need_scope() {   # validate in the current shell (a die inside $(scope_ips) would only exit the subshell)
+  case $1 in all|osd|mds) return 0 ;; esac
+  ip_of "$1" >/dev/null || die "unknown scope '$1' (all | mon | mgr | osd | mds | <service>)"
+}
+scope_ips() {
+  case $1 in
+    all) echo "$TB_NET.0/24" ;;
+    osd) local s; for s in "${OSDS[@]}"; do ip_of "$s"; done ;;
+    mds) local s; for s in "${MDSS[@]}"; do ip_of "$s"; done ;;
+    *) ip_of "$1" || die "unknown scope '$1' (all | mon | mgr | osd | mds | <service>)" ;;
+  esac
+}
+expand_clients() {   # "all" or a list of client names
+  if [ "${1:-all}" = all ]; then printf '%s\n' "${CLIENTS[@]}"; else printf '%s\n' "$@"; fi
+}
+
+# ---------------------------------------------------------------- commands
+cmd_help() {
+  cat <<EOF
+Usage: ./tb <command> [args]          (config: .env; project=$TB_PROJECT net=$TB_NET.0/24 ceph=$CEPH_TAG)
+
+Lifecycle
+  doctor                 check host prerequisites (docker, compose, /dev/fuse, netem, AppArmor, disk)
+  build                  build the testbed image for CEPH_TAG
+  up                     start the cluster (build if needed) and wait until healthy
+  wait                   wait for HEALTH_OK, 3 OSDs up/in, active+standby MDS, clients ready
+  status                 containers, ceph -s, OSD tree, fs status
+  down                   stop and remove containers; keep data volumes
+  destroy [--yes]        remove containers AND data volumes (asks first)
+  reset [--yes]          destroy, then up (fresh cluster)
+  restart|stop|start <svc>...
+
+Inspection
+  ips                    service → IP table
+  info                   versions: ceph, libfuse linked by ceph-fuse, kernel, image
+  logs <svc> [-f]        daemon logs
+  sh <svc>               interactive shell in a container
+  exec <svc> <cmd...>    run a command in a container (non-interactive)
+  ceph <args...>         run the ceph CLI on the mon (e.g. ./tb ceph osd df)
+
+Clients
+  mount <client|all> [ceph-fuse args...]   mount CephFS at /mnt/cephfs (e.g. --fuse_disable_pagecache=true)
+  umount <client|all>                      unmount (works even if ceph-fuse is hung or evicted)
+  timeouts <session_timeout> [session_autoclose]   set fs session timers (minimum 30 s)
+
+Faults (target = a service; scope = all | mon | mgr | osd | mds | <service>)
+  fault partition <svc> [scope=all] [drop|reject]   cut <svc> off from <scope> with iptables
+  fault netem <svc> <delay_ms> [loss_pct] [scope=all]
+  fault pause <svc>      docker pause (freezes all processes in the container)
+  fault stop-daemon <client>   SIGSTOP ceph-fuse only
+  fault kill <svc>       docker kill (e.g. mds-a, osd1)
+  heal <svc|all>         undo every fault on <svc>: unpause, start, iptables -F, tc del, SIGCONT
+
+Experiments
+  trial [run_trial.py args...]   run one measurement trial (see harness/run_trial.py --help)
+EOF
+}
+
+cmd_doctor() {
+  local rc=0
+  echo "Host: $(uname -srm)"
+  if command -v docker >/dev/null 2>&1; then ok "docker CLI: $(docker --version 2>/dev/null | head -1)"; else bad "docker CLI not found"; rc=1; fi
+  if docker info >/dev/null 2>&1; then ok "docker daemon reachable"; else bad "docker daemon not reachable (is it running? permissions? DOCKER_HOST?)"; rc=1; fi
+  if docker compose version >/dev/null 2>&1; then ok "docker compose plugin: $(docker compose version --short 2>/dev/null)";
+  elif command -v docker-compose >/dev/null 2>&1; then ok "docker-compose: $(docker-compose version --short 2>/dev/null || true)";
+  else bad "docker compose not found (install the compose plugin)"; rc=1; fi
+  if [ -n "${TB_TOOLBOX:-}" ]; then warn "inside the toolbox: /dev/fuse and kernel modules are the host's and are not checked here";
+  elif [ -c /dev/fuse ]; then ok "/dev/fuse present"; else bad "/dev/fuse missing (load the fuse module: sudo modprobe fuse)"; rc=1; fi
+  if [ -d /sys/module/sch_netem ] || modinfo sch_netem >/dev/null 2>&1; then ok "sch_netem available (tc netem faults)";
+  else warn "sch_netem not found: netem faults will fail (sudo modprobe sch_netem)"; fi
+  if [ -d /sys/module/nf_tables ] || [ -d /sys/module/ip_tables ] || modinfo nf_tables >/dev/null 2>&1; then ok "netfilter available (iptables partitions)";
+  else warn "nf_tables/ip_tables not loaded: partitions may fail"; fi
+  if apparmor_confined; then ok "AppArmor confines containers: clients run unconfined (compose.apparmor.yaml)"; fi
+  if command -v python3 >/dev/null 2>&1; then ok "python3 (harness, tb wait): $(python3 --version 2>&1)"; else bad "python3 not found (needed by tb wait and the harness)"; rc=1; fi
+  local root; root=$(docker info --format '{{.DockerRootDir}}' 2>/dev/null || true)
+  if [ -n "$root" ] && [ -d "$root" ]; then
+    local avail; avail=$(df -Pk "$root" | awk 'NR==2{print int($4/1048576)}')
+    if [ "${avail:-0}" -ge 10 ]; then ok "disk free under $root: ${avail} GiB"; else warn "only ${avail} GiB free under $root (OSD files are sparse, 10 GiB each)"; fi
+  fi
+  local mem; mem=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo 2>/dev/null || echo 0)
+  if [ "$mem" -ge 6 ]; then ok "memory available: ${mem} GiB"; else warn "memory available: ${mem} GiB (3 OSDs target ~1 GiB each; lower TB_OSD_MEMORY_TARGET)"; fi
+  return $rc
+}
+
+cmd_build() { dc build "$@"; }
+
+cmd_up() {
+  # Create runs/ as this user first; otherwise a rootful Docker creates it owned by root.
+  mkdir -p "$TB_RUNS_DIR/manual"
+  dc up -d "$@"
+  cmd_wait
+}
+
+cmd_wait() {
+  local deadline=$((SECONDS + TB_WAIT_TIMEOUT)) last="" now
+  info "waiting up to ${TB_WAIT_TIMEOUT}s for the cluster to become healthy"
+  while :; do
+    now=$(ceph_ status --format json 2>/dev/null | python3 -c '
+import json, sys
+try:
+    s = json.load(sys.stdin)
+except Exception:
+    print("mon not answering"); sys.exit(0)
+h = s.get("health", {}).get("status", "?")
+o = s.get("osdmap", {}); o = o.get("osdmap", o)
+up, inn = o.get("num_up_osds", 0), o.get("num_in_osds", 0)
+fs = s.get("fsmap", {})
+active = sum(1 for r in fs.get("by_rank", []) if r.get("status") == "up:active")
+standby = fs.get("up:standby", 0) + sum(1 for r in fs.get("by_rank", []) if "standby-replay" in r.get("status", ""))
+pg = s.get("pgmap", {})
+total = pg.get("num_pgs", 0)
+clean = sum(x["count"] for x in pg.get("pgs_by_state", []) if x.get("state_name") == "active+clean")
+ready = h == "HEALTH_OK" and up == 3 and inn == 3 and active >= 1 and standby >= 1 and total > 0 and clean == total
+print(("READY " if ready else "") + f"health={h} osd={up}/{inn} up/in mds={active} active+{standby} standby pgs={clean}/{total} clean")
+' 2>/dev/null || echo "mon not answering")
+    if [ "$now" != "$last" ]; then info "${now#READY }"; last=$now; fi
+    if [[ $now == READY* ]]; then
+      local c
+      for c in "${CLIENTS[@]}"; do
+        # grep without -q reads to the end: with -q, docker logs gets SIGPIPE and pipefail fails it
+        until docker logs "$(cname "$c")" 2>&1 | grep '\] ready' >/dev/null; do
+          [ $SECONDS -lt $deadline ] || die "timed out waiting for $c"
+          sleep 2
+        done
+      done
+      info "cluster healthy; clients ready"
+      return 0
+    fi
+    [ $SECONDS -lt $deadline ] || { ceph_ health detail 2>/dev/null || true; die "timed out after ${TB_WAIT_TIMEOUT}s"; }
+    sleep 3
+  done
+}
+
+cmd_status() {
+  dc ps --format 'table {{.Service}}\t{{.State}}\t{{.Status}}' 2>/dev/null || dc ps
+  echo; ceph_ -s || true
+  echo; ceph_ osd tree || true
+  echo; ceph_ fs status cephfs || true
+}
+
+# Unmount clients before stopping the servers: a kernel-client mount whose cluster disappears
+# hangs its container in the kernel, and the container can then no longer be removed.
+umount_clients_quiet() {
+  local c
+  for c in "${CLIENTS[@]}"; do
+    [ "$(state "$c")" = running ] || continue
+    timeout 30 docker exec "$(cname "$c")" bash /harness/umount.sh >/dev/null 2>&1 || true
+  done
+}
+cmd_down() { umount_clients_quiet; dc down "$@"; }
+
+confirm_destroy() {
+  [ "${1:-}" = "--yes" ] && return 0
+  local ans
+  read -r -p "This deletes all containers AND data volumes of project '$TB_PROJECT'. Type the project name to confirm: " ans
+  [ "$ans" = "$TB_PROJECT" ] || die "not confirmed"
+}
+cmd_destroy() { confirm_destroy "${1:-}"; umount_clients_quiet; dc down -v --remove-orphans; }
+cmd_reset()   { confirm_destroy "${1:-}"; umount_clients_quiet; dc down -v --remove-orphans; cmd_up; }
+
+cmd_restart() { [ $# -gt 0 ] || die "usage: tb restart <svc>..."; local s; for s in "$@"; do need_service "$s"; docker restart "$(cname "$s")" >/dev/null; info "restarted $s"; done; }
+cmd_stop()    { [ $# -gt 0 ] || die "usage: tb stop <svc>...";    local s; for s in "$@"; do need_service "$s"; docker stop "$(cname "$s")" >/dev/null; info "stopped $s"; done; }
+cmd_start()   { [ $# -gt 0 ] || die "usage: tb start <svc>...";   local s; for s in "$@"; do need_service "$s"; docker start "$(cname "$s")" >/dev/null; info "started $s"; done; }
+
+cmd_ips() { local s; printf '%-9s %-16s %s\n' SERVICE IP CONTAINER; for s in "${SERVICES[@]}"; do printf '%-9s %-16s %s\n' "$s" "$(ip_of "$s")" "$(cname "$s")"; done; }
+
+cmd_info() {
+  echo "project:   $TB_PROJECT   network: $TB_NET.0/24"
+  echo "image:     cephfuse-testbed/ceph:$CEPH_TAG"
+  echo "host:      $(uname -srm)"
+  echo "ceph:      $(cexec mon ceph --version 2>/dev/null || echo '(mon not running)')"
+  echo "ceph-fuse: $(cexec client1 sh -c 'ldd /usr/bin/ceph-fuse | grep -o "libfuse[0-9]*\.so\.[0-9]*" | head -1' 2>/dev/null || echo '(client1 not running)')"
+  echo "           (libfuse.so.2: no auto_inval_data — see docs/ceph-fuse-code-path.md)"
+}
+
+cmd_logs() { [ $# -ge 1 ] || die "usage: tb logs <svc> [-f]"; need_service "$1"; local s=$1; shift; docker logs "$@" "$(cname "$s")"; }
+cmd_sh()   { [ $# -ge 1 ] || die "usage: tb sh <svc>"; need_service "$1"; docker exec -it "$(cname "$1")" bash; }
+cmd_exec() { [ $# -ge 2 ] || die "usage: tb exec <svc> <command...>"; need_service "$1"; local s=$1; shift; docker exec "$(cname "$s")" "$@"; }
+cmd_ceph() { ceph_ "$@"; }
+
+cmd_mount() {
+  [ $# -ge 1 ] || die "usage: tb mount <client|all> [ceph-fuse args...]"
+  local target=$1; shift
+  local c
+  while read -r c; do
+    is_client "$c" || die "'$c' is not a client"
+    cexec "$c" bash /harness/mount.sh "/runs/manual/$c-ceph-fuse.log" "$@" >/dev/null
+    info "$c: mounted /mnt/cephfs (log: $TB_RUNS_DIR/manual/$c-ceph-fuse.log)"
+  done < <(expand_clients "$target")
+}
+cmd_umount() {
+  local c
+  while read -r c; do
+    is_client "$c" || die "'$c' is not a client"
+    cexec "$c" bash /harness/umount.sh || true
+    info "$c: unmounted"
+  done < <(expand_clients "${1:-all}")
+}
+
+cmd_timeouts() {
+  [ $# -ge 1 ] || die "usage: tb timeouts <session_timeout> [session_autoclose]"
+  ceph_ fs set cephfs session_timeout "$1"
+  if [ $# -ge 2 ]; then ceph_ fs set cephfs session_autoclose "$2"; fi
+  ceph_ fs get cephfs 2>/dev/null | grep -E 'session_(timeout|autoclose)' || true
+}
+
+cmd_fault() {
+  [ $# -ge 2 ] || die "usage: tb fault <partition|netem|pause|stop-daemon|kill> <svc> [...] (see ./tb help)"
+  local kind=$1 svc=$2; shift 2
+  need_service "$svc"
+  case $kind in
+    partition)
+      local scope=${1:-all} mode=${2:-drop} ip rules=()
+      need_scope "$scope"
+      [[ $mode == drop || $mode == reject ]] || die "partition mode must be drop or reject"
+      for ip in $(scope_ips "$scope"); do
+        if [ "$mode" = reject ]; then
+          rules+=("iptables -A OUTPUT -p tcp -d $ip -j REJECT --reject-with tcp-reset" "iptables -A INPUT -p tcp -s $ip -j REJECT --reject-with tcp-reset")
+        else
+          rules+=("iptables -A OUTPUT -d $ip -j DROP" "iptables -A INPUT -s $ip -j DROP")
+        fi
+      done
+      cexec "$svc" bash -c "$(IFS=';'; echo "${rules[*]}")"
+      info "$svc partitioned from '$scope' ($mode)" ;;
+    netem)
+      [ $# -ge 1 ] || die "usage: tb fault netem <svc> <delay_ms> [loss_pct] [scope]"
+      local delay=$1 loss=${2:-0} scope=${3:-all} spec ip
+      need_scope "$scope"
+      spec="delay ${delay}ms"; [ "$loss" != 0 ] && spec="$spec loss ${loss}%"
+      if [ "$scope" = all ]; then
+        cexec "$svc" tc qdisc add dev eth0 root netem $spec
+      else
+        cexec "$svc" tc qdisc add dev eth0 root handle 1: prio
+        cexec "$svc" tc qdisc add dev eth0 parent 1:3 handle 30: netem $spec
+        for ip in $(scope_ips "$scope"); do
+          cexec "$svc" tc filter add dev eth0 parent 1:0 protocol ip prio 1 u32 match ip dst "$ip/32" flowid 1:3
+        done
+      fi
+      info "$svc: netem '$spec' towards '$scope'" ;;
+    pause)       docker pause "$(cname "$svc")" >/dev/null; info "$svc paused" ;;
+    kill)        docker kill "$(cname "$svc")" >/dev/null; info "$svc killed (heal or start to restart)" ;;
+    stop-daemon) is_client "$svc" || die "stop-daemon targets a client"; cexec "$svc" pkill -STOP -x ceph-fuse; info "$svc: ceph-fuse stopped (SIGSTOP)" ;;
+    *) die "unknown fault '$kind'" ;;
+  esac
+}
+
+cmd_heal() {
+  local targets=() t
+  if [ "${1:-all}" = all ]; then targets=("${SERVICES[@]}"); else need_service "$1"; targets=("$1"); fi
+  for t in "${targets[@]}"; do
+    case $(state "$t") in
+      paused) docker unpause "$(cname "$t")" >/dev/null; info "$t unpaused" ;;
+      exited|created) docker start "$(cname "$t")" >/dev/null; info "$t started" ;;
+      missing) continue ;;
+    esac
+    cexec "$t" bash -c 'iptables -F; tc qdisc del dev eth0 root 2>/dev/null; pkill -CONT -x ceph-fuse 2>/dev/null; true' || true
+  done
+  info "healed: ${targets[*]}"
+}
+
+cmd_trial() { exec python3 "$TB_DIR/harness/run_trial.py" "$@"; }
+
+# ---------------------------------------------------------------- dispatch
+cmd=${1:-help}; shift || true
+case $cmd in
+  help|-h|--help) cmd_help ;;
+  doctor|build|up|wait|status|down|destroy|reset|restart|stop|start|ips|info|logs|sh|exec|ceph|mount|umount|timeouts|fault|heal|trial)
+    "cmd_$cmd" "$@" ;;
+  *) cmd_help; die "unknown command '$cmd'" ;;
+esac

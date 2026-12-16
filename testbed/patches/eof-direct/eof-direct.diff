@@ -1,0 +1,88 @@
+--- a/src/common/options/mds-client.yaml.in
++++ b/src/common/options/mds-client.yaml.in
+@@ -353,6 +353,19 @@
+   default: false
+   services:
+   - mds_client
++- name: fuse_cache_requires_fc
++  type: bool
++  level: advanced
++  desc: open a file with direct I/O when this client holds no Fc cap for it
++  long_desc: Without the Fc cap (for example while another client writes the file), the
++    kernel page cache of a ceph-fuse mount can hold stale data, and on Linux a read at the
++    end of a file that another client is extending can return zeros. With this option,
++    such opens bypass the page cache, as fuse_disable_pagecache does for every file. Files
++    opened while this client may cache them are not affected. A shared mmap of a file
++    opened with direct I/O needs FUSE_DIRECT_IO_ALLOW_MMAP support.
++  default: false
++  services:
++  - mds_client
+ - name: fuse_allow_other
+   type: bool
+   level: advanced
+--- a/src/client/Client.h
++++ b/src/client/Client.h
+@@ -640,6 +640,7 @@
+   int ll_link(Inode *in, Inode *newparent, const char *newname,
+ 	      const UserPerm& perm);
+   int ll_open(Inode *in, int flags, Fh **fh, const UserPerm& perms);
++  int ll_caps_issued(Inode *in);
+   int _ll_create(Inode *parent, const char *name, mode_t mode,
+ 	      int flags, InodeRef *in, int caps, Fh **fhp,
+ 	      const UserPerm& perms);
+--- a/src/client/Client.cc
++++ b/src/client/Client.cc
+@@ -15777,6 +15777,14 @@
+   return _fsync(dirp->inode.get(), false);
+ }
+ 
++// the caps this client holds for the inode now (ceph-fuse decides at open whether the
++// kernel may cache the file)
++int Client::ll_caps_issued(Inode *in)
++{
++  std::scoped_lock lock(client_lock);
++  return in->caps_issued();
++}
++
+ int Client::ll_open(Inode *in, int flags, Fh **fhp, const UserPerm& perms)
+ {
+   ceph_assert(!(flags & O_CREAT));
+--- a/src/client/fuse_ll.cc
++++ b/src/client/fuse_ll.cc
+@@ -827,6 +827,18 @@
+   cfuse->iput(nin);
+ }
+ 
++// Without the Fc cap this client may not cache the file's data: another client is writing
++// it. Kernel pages for the file could then be stale. And on Linux, a read at the end of a file
++// that grows elsewhere can return the zeros that pad its last cached page, while the kernel
++// raises the file size before it drops that page (fs/fuse, fuse_change_attributes). Optionally
++// open such files with direct I/O. FUSE fixes the choice at open, so an fd opened while the
++// client held Fc keeps using the page cache.
++static bool open_uncached(CephFuse::Handle *cfuse, Inode *in)
++{
++  return cfuse->client->cct->_conf.get_val<bool>("fuse_cache_requires_fc") &&
++         !(cfuse->client->ll_caps_issued(in) & CEPH_CAP_FILE_CACHE);
++}
++
+ static void fuse_ll_open(fuse_req_t req, fuse_ino_t ino,
+ 			 struct fuse_file_info *fi)
+ {
+@@ -850,7 +862,7 @@
+       "fuse_disable_pagecache");
+     auto fuse_use_invalidate_cb = cfuse->client->cct->_conf.get_val<bool>(
+       "fuse_use_invalidate_cb");
+-    if (fuse_disable_pagecache)
++    if (fuse_disable_pagecache || open_uncached(cfuse, in))
+       fi->direct_io = 1;
+     else if (fuse_use_invalidate_cb)
+       fi->keep_cache = 1;
+@@ -1113,7 +1125,7 @@
+       "fuse_disable_pagecache");
+     auto fuse_use_invalidate_cb = cfuse->client->cct->_conf.get_val<bool>(
+       "fuse_use_invalidate_cb");
+-    if (fuse_disable_pagecache)
++    if (fuse_disable_pagecache || open_uncached(cfuse, i2))
+       fi->direct_io = 1;
+     else if (fuse_use_invalidate_cb)
+       fi->keep_cache = 1;

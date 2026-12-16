@@ -1,0 +1,119 @@
+diff --git a/src/client/Client.cc b/src/client/Client.cc
+index 588eb16..ada6744 100644
+--- a/src/client/Client.cc
++++ b/src/client/Client.cc
+@@ -2591,6 +2591,7 @@ void Client::handle_client_session(const MConstRef<MClientSession>& m)
+       bool was_stale = ceph_clock_now() >= session->cap_ttl;
+       session->cap_ttl =
+ 	session->last_cap_renew_request + mdsmap->get_session_timeout();
++      session->caches_dropped = false;
+       if (was_stale)
+ 	wake_up_session_caps(session.get(), false);
+     }
+@@ -2601,6 +2602,7 @@ void Client::handle_client_session(const MConstRef<MClientSession>& m)
+     session->cap_gen++;
+     session->cap_ttl = ceph_clock_now();
+     session->cap_ttl -= 1;
++    _drop_session_caches(session.get());
+     renew_caps(session.get());
+     break;
+ 
+@@ -4512,6 +4514,39 @@ void Client::_invalidate_inode_cache(Inode *in, int64_t off, int64_t len)
+   _schedule_invalidate_callback(in, off, len);
+ }
+ 
++/*
++ * The cap lease of session s has lapsed (cap_ttl passed without a RENEWCAPS
++ * reply), or the MDS told us the session is stale.  Its caps no longer count
++ * (Inode::cap_is_valid), so a read that reaches us waits in get_caps() until
++ * the session is renewed or closed.  The MDS may give conflicting caps to
++ * other clients once session_timeout has passed since it last heard from us,
++ * which is no earlier than our cap_ttl.  But with keep_cache the kernel keeps
++ * answering reads from its page cache without asking us (pages may also come
++ * from _read_sync under Fr alone), and a cap the MDS re-issues unchanged on
++ * resume would let the ObjectCacher do the same.  So drop the cached data of
++ * every inode this session let us read: clean ObjectCacher buffers, and the
++ * kernel pages through the invalidate callback.  Once per lapse.
++ */
++void Client::_drop_session_caches(MetaSession *s)
++{
++  s->caches_dropped = true;
++  unsigned n = 0;
++  for (auto p = s->caps.begin(); !p.end(); ++p) {
++    Cap *cap = *p;
++    if (!((cap->issued | cap->implemented) &
++	  (CEPH_CAP_FILE_CACHE | CEPH_CAP_FILE_RD)))
++      continue;
++    Inode *in = &cap->inode;
++    if (cct->_conf->client_oc)
++      objectcacher->release_set(&in->oset); // clean buffers only
++    _schedule_invalidate_callback(in, 0, 0);
++    n++;
++  }
++  ldout(cct, 1) << __func__ << " mds." << s->mds_num << " cap_ttl " << s->cap_ttl
++		<< " cap_gen " << s->cap_gen << ": dropped caches of " << n
++		<< " inodes" << dendl;
++}
++
+ bool Client::_release(Inode *in)
+ {
+   ldout(cct, 20) << "_release " << *in << dendl;
+@@ -6006,6 +6041,15 @@ void Client::handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const M
+     else if (revoked & ceph_deleg_caps_for_type(CEPH_DELEGATION_WR))
+       in->recall_deleg(true);
+ 
++    // ceph-fuse opens files with keep_cache, so the kernel page cache can
++    // hold pages for this inode while the ObjectCacher is empty (e.g. pages
++    // filled by _read_sync under Fr without Fc, or later served by the kernel
++    // without reaching us). get_caps_used() cannot see those pages; like the
++    // kernel client, treat Fc as in use on revoke so that _release() drops
++    // the page cache via the invalidate callback. LazyIO is still handled by
++    // adjust_caps_used_for_lazyio() below.
++    if (revoked & CEPH_CAP_FILE_CACHE)
++      used |= CEPH_CAP_FILE_CACHE;
+     used = adjust_caps_used_for_lazyio(used, cap->issued, cap->implemented);
+     if ((used & revoked & (CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO)) &&
+ 	!_flush(in, new C_Client_FlushComplete(this, in))) {
+@@ -7251,6 +7295,16 @@ void Client::tick()
+ 
+   renew_and_flush_cap_releases();
+ 
++  // A session whose cap lease lapsed can no longer vouch for cached data.
++  {
++    utime_t wall = ceph_clock_now();
++    for (auto &p : mds_sessions) {
++      MetaSession *s = p.second.get();
++      if (!s->caches_dropped && !s->caps.empty() && wall >= s->cap_ttl)
++	_drop_session_caches(s);
++    }
++  }
++
+   // delayed caps
+   xlist<Inode*>::iterator p = delayed_list.begin();
+   while (!p.end()) {
+diff --git a/src/client/Client.h b/src/client/Client.h
+index 54f275d..4064d7e 100644
+--- a/src/client/Client.h
++++ b/src/client/Client.h
+@@ -817,6 +817,7 @@ public:
+   void _schedule_invalidate_callback(Inode *in, int64_t off, int64_t len);
+   void _invalidate_inode_cache(Inode *in);
+   void _invalidate_inode_cache(Inode *in, int64_t off, int64_t len);
++  void _drop_session_caches(MetaSession *s);
+   void _async_invalidate(vinodeno_t ino, int64_t off, int64_t len);
+ 
+   void _schedule_ino_release_callback(Inode *in);
+diff --git a/src/client/MetaSession.h b/src/client/MetaSession.h
+index 3013062..1ea52ba 100644
+--- a/src/client/MetaSession.h
++++ b/src/client/MetaSession.h
+@@ -23,6 +23,9 @@ struct MetaSession {
+   uint64_t cap_gen = 0;
+   utime_t cap_ttl, last_cap_renew_request;
+   uint64_t cap_renew_seq = 0;
++  // set once Client::_drop_session_caches() ran for the current lapse of
++  // cap_ttl (or STALE); cleared when a RENEWCAPS reply extends cap_ttl
++  bool caches_dropped = false;
+   entity_addrvec_t addrs;
+   feature_bitset_t mds_features;
+   feature_bitset_t mds_metric_flags;

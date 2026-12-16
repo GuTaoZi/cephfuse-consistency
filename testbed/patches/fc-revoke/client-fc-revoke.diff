@@ -1,0 +1,20 @@
+diff --git a/src/client/Client.cc b/src/client/Client.cc
+index 588eb16..14bdc03 100644
+--- a/src/client/Client.cc
++++ b/src/client/Client.cc
+@@ -6006,6 +6006,15 @@ void Client::handle_cap_grant(MetaSession *session, Inode *in, Cap *cap, const M
+     else if (revoked & ceph_deleg_caps_for_type(CEPH_DELEGATION_WR))
+       in->recall_deleg(true);
+ 
++    // ceph-fuse opens files with keep_cache, so the kernel page cache can
++    // hold pages for this inode while the ObjectCacher is empty (e.g. pages
++    // filled by _read_sync under Fr without Fc, or later served by the kernel
++    // without reaching us). get_caps_used() cannot see those pages; like the
++    // kernel client, treat Fc as in use on revoke so that _release() drops
++    // the page cache via the invalidate callback. LazyIO is still handled by
++    // adjust_caps_used_for_lazyio() below.
++    if (revoked & CEPH_CAP_FILE_CACHE)
++      used |= CEPH_CAP_FILE_CACHE;
+     used = adjust_caps_used_for_lazyio(used, cap->issued, cap->implemented);
+     if ((used & revoked & (CEPH_CAP_FILE_BUFFER | CEPH_CAP_FILE_LAZYIO)) &&
+ 	!_flush(in, new C_Client_FlushComplete(this, in))) {

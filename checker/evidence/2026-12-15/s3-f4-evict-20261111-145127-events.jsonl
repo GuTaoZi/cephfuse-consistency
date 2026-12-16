@@ -1,0 +1,5 @@
+{"ev": "mounted", "t": 1794426724245041306}
+{"ev": "workload_start", "t": 1794426726371822206}
+{"ev": "fault_start", "t": 1794426744593830136, "id": 1, "kind": "partition", "target": "client2", "scope": "all", "t_req": 1794426744452056395}
+{"ev": "fault_end", "t": 1794426819712408483, "id": 1, "t_req": 1794426819594049377}
+{"ev": "workload_stop", "t": 1794426839712631076}

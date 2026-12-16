@@ -1,0 +1,45 @@
+{
+  "name": "18-append-hold-open",
+  "description": "as 02, but the writer keeps the file open: the file lock stays in MIX, so readers hold no Fc",
+  "harness": "run_trial",
+  "args": {
+    "fault": "none",
+    "duration": 60,
+    "writer-mode": "append",
+    "writer-hold-open": true,
+    "blocks": 1,
+    "writer-interval": 0.02,
+    "paths": "fd,reopen",
+    "no-create": true
+  },
+  "repeat": 1,
+  "expect": {
+    "holds": [
+      "P1",
+      "phantom-misplaced",
+      "unknown-version"
+    ],
+    "allow": [
+      "phantom-zero-tail"
+    ],
+    "max_window_s": 1.0
+  },
+  "xfail": [
+    {
+      "images": [
+        "v19.2.7",
+        "v19.2.7-fence",
+        "v19.2.7-fix",
+        "v19.2.7-fix4"
+      ],
+      "reason": "read retry returns a misplaced block (read-retry)"
+    },
+    {
+      "images": [
+        "v19.2.7-patched*"
+      ],
+      "reason": "read retry returns a misplaced block (read-retry is not in this image); misplaced reads decode as other versions, so P1 can fail too"
+    }
+  ],
+  "note": "the base for 19"
+}

@@ -1,0 +1,51 @@
+diff --git a/src/osd/PrimaryLogPG.cc b/src/osd/PrimaryLogPG.cc
+index 4ae18ec..6d40455 100644
+--- a/src/osd/PrimaryLogPG.cc
++++ b/src/osd/PrimaryLogPG.cc
+@@ -1955,6 +1955,30 @@ void PrimaryLogPG::do_request(
+  * pg lock will be held (if multithreaded)
+  * osd_lock NOT held.
+  */
++namespace {
++// A request carries the OSD map epoch its sender had when it sent it. If the sender was on
++// the blocklist in any map from that epoch on, it was fenced while the request was in
++// flight, and the request must not take effect, even if the blocklist entry has since
++// expired or been removed: otherwise an evicted client's old writes land after the fence is
++// lifted and overwrite data that other clients wrote meanwhile. Maps the OSD no longer
++// stores are skipped, and at most kMaxFenceScan of them are looked at.
++constexpr epoch_t kMaxFenceScan = 500;
++
++bool blocklisted_since(OSDService *osd, epoch_t since, epoch_t cur,
++                       const entity_addr_t& addr)
++{
++  epoch_t first = since;
++  if (cur > kMaxFenceScan && first < cur - kMaxFenceScan)
++    first = cur - kMaxFenceScan;
++  for (epoch_t e = first; e < cur; ++e) {
++    OSDMapRef m = osd->try_get_map(e);
++    if (m && m->is_blocklisted(addr))
++      return true;
++  }
++  return false;
++}
++} // anonymous namespace
++
+ void PrimaryLogPG::do_op(OpRequestRef& op)
+ {
+   FUNCTRACE(cct);
+@@ -2083,6 +2107,15 @@ void PrimaryLogPG::do_op(OpRequestRef& op)
+     osd->reply_op_error(op, -EBLOCKLISTED);
+     return;
+   }
++  // ...or blocklisted at any time since it sent this request?
++  if (m->get_map_epoch() < get_osdmap_epoch() &&
++      blocklisted_since(osd, m->get_map_epoch(), get_osdmap_epoch(),
++                        m->get_source_addr())) {
++    dout(1) << "do_op " << m->get_source_addr() << " was blocklisted after epoch "
++            << m->get_map_epoch() << ", refusing " << *m << dendl;
++    osd->reply_op_error(op, -EBLOCKLISTED);
++    return;
++  }
+ 
+   // order this op as a write?
+   bool write_ordered = op->rwordered();

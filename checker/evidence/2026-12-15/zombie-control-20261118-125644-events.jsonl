@@ -1,0 +1,5 @@
+{"ev": "workload_start", "t": 1795024641622881434}
+{"ev": "fault_start", "t": 1795024656844009980, "id": 1, "kind": "partition", "target": "client2"}
+{"ev": "evicted", "t": 1795024691799512609}
+{"ev": "durable_write", "t": 1795024692218428959, "ok": true}
+{"ev": "fault_end", "t": 1795024692320937249, "id": 1}

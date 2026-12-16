@@ -1,0 +1,101 @@
+# CephFS cluster for ceph-fuse consistency experiments:
+#   1 MON, 1 MGR, 3 OSDs (BlueStore on a file), 2 MDS (active + standby), 3 ceph-fuse clients.
+# Every daemon has its own container and a static IP, so client<->MDS and client<->OSD
+# links can be cut independently. Manage it with ./tb (see README.md).
+name: ${TB_PROJECT:-cephfuse}
+
+x-ceph: &ceph
+  image: cephfuse-testbed/ceph:${CEPH_TAG:-v19.2.7}
+  build:
+    context: ./image
+    args: { CEPH_TAG: "${CEPH_TAG:-v19.2.7}" }
+  cap_add: [NET_ADMIN]          # tc / iptables for fault injection
+  volumes:
+    - cephconf:/etc/ceph        # ceph.conf + keyrings, written by the mon on first boot
+  restart: "no"
+
+x-env: &env
+  TB_NET: ${TB_NET:-172.30.0}
+  TB_POOL_SIZE: ${TB_POOL_SIZE:-3}
+  TB_POOL_MIN_SIZE: ${TB_POOL_MIN_SIZE:-2}
+  TB_OSD_BLOCK_SIZE: ${TB_OSD_BLOCK_SIZE:-10737418240}
+  TB_OSD_MEMORY_TARGET: ${TB_OSD_MEMORY_TARGET:-1073741824}
+  TB_STANDBY_REPLAY: ${TB_STANDBY_REPLAY:-false}
+
+x-client: &client
+  <<: *ceph
+  cap_add: [NET_ADMIN, SYS_ADMIN]
+  devices: ["/dev/fuse:/dev/fuse"]
+  # On AppArmor hosts tb adds compose.apparmor.yaml, which runs the clients unconfined.
+  volumes:
+    - cephconf:/etc/ceph
+    - ./harness:/harness:ro
+    - ${TB_RUNS_DIR:-./runs}:/runs
+
+services:
+  mon:
+    <<: *ceph
+    hostname: mon
+    environment: { <<: *env, ROLE: mon }
+    volumes: [cephconf:/etc/ceph, mon-data:/var/lib/ceph/mon]
+    networks: { cephnet: { ipv4_address: "${TB_NET:-172.30.0}.10" } }
+  mgr:
+    <<: *ceph
+    hostname: mgr
+    environment: { <<: *env, ROLE: mgr, NAME: x }
+    networks: { cephnet: { ipv4_address: "${TB_NET:-172.30.0}.11" } }
+  osd0:
+    <<: *ceph
+    hostname: osd0
+    environment: { <<: *env, ROLE: osd, OSD_ID: "0" }
+    volumes: [cephconf:/etc/ceph, osd0-data:/var/lib/ceph/osd]
+    networks: { cephnet: { ipv4_address: "${TB_NET:-172.30.0}.20" } }
+  osd1:
+    <<: *ceph
+    hostname: osd1
+    environment: { <<: *env, ROLE: osd, OSD_ID: "1" }
+    volumes: [cephconf:/etc/ceph, osd1-data:/var/lib/ceph/osd]
+    networks: { cephnet: { ipv4_address: "${TB_NET:-172.30.0}.21" } }
+  osd2:
+    <<: *ceph
+    hostname: osd2
+    environment: { <<: *env, ROLE: osd, OSD_ID: "2" }
+    volumes: [cephconf:/etc/ceph, osd2-data:/var/lib/ceph/osd]
+    networks: { cephnet: { ipv4_address: "${TB_NET:-172.30.0}.22" } }
+  mds-a:
+    <<: *ceph
+    hostname: mds-a
+    environment: { <<: *env, ROLE: mds, NAME: a }
+    networks: { cephnet: { ipv4_address: "${TB_NET:-172.30.0}.30" } }
+  mds-b:
+    <<: *ceph
+    hostname: mds-b
+    environment: { <<: *env, ROLE: mds, NAME: b }
+    networks: { cephnet: { ipv4_address: "${TB_NET:-172.30.0}.31" } }
+  client1:
+    <<: *client
+    hostname: client1
+    environment: { <<: *env, ROLE: client, NAME: client1 }
+    networks: { cephnet: { ipv4_address: "${TB_NET:-172.30.0}.101" } }
+  client2:
+    <<: *client
+    hostname: client2
+    environment: { <<: *env, ROLE: client, NAME: client2 }
+    networks: { cephnet: { ipv4_address: "${TB_NET:-172.30.0}.102" } }
+  client3:
+    <<: *client
+    hostname: client3
+    environment: { <<: *env, ROLE: client, NAME: client3 }
+    networks: { cephnet: { ipv4_address: "${TB_NET:-172.30.0}.103" } }
+
+networks:
+  cephnet:
+    ipam:
+      config: [{ subnet: "${TB_NET:-172.30.0}.0/24" }]
+
+volumes:
+  cephconf:
+  mon-data:
+  osd0-data:
+  osd1-data:
+  osd2-data:

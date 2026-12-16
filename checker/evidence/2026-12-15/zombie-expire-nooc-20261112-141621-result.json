@@ -1,0 +1,8 @@
+{
+ "mode": "expire",
+ "v_final": 74,
+ "kind": "ok",
+ "client2_last_acked": 73,
+ "zombie_overwrite": true,
+ "blocklist_after": ""
+}

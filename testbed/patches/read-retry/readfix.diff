@@ -1,0 +1,51 @@
+diff --git a/src/client/Client.cc b/src/client/Client.cc
+index 588eb16..11fa105 100644
+--- a/src/client/Client.cc
++++ b/src/client/Client.cc
+@@ -11015,6 +11015,9 @@ int64_t Client::_read(Fh *f, int64_t offset, uint64_t size, bufferlist *bl,
+   std::unique_ptr<Context> iofinish = nullptr;
+   std::unique_ptr<C_Read_Finisher> crf = nullptr;
+   int64_t rc = 0;
++  // Bytes already in *bl from earlier passes: a blocking read that stops short
++  // at the old EOF (checkeof) re-verifies the size and reads on (goto retry).
++  int64_t rc_retry = 0;
+   const auto& conf = cct->_conf;
+   Inode *in = f->inode.get();
+   utime_t lat;
+@@ -11113,7 +11116,18 @@ retry:
+     if (f->flags & O_RSYNC) {
+       _flush_range(in, offset, size);
+     }
+-    rc = _read_async(f, offset, size, bl, iofinish.get());
++    if (rc_retry) {
++      // The ObjectCacher assembles its result into the bufferlist it is given
++      // (clearing it first), which would drop the bytes read before the retry:
++      // read the rest into a separate bufferlist and append it.
++      ceph_assert(!onfinish);
++      bufferlist tbl;
++      rc = _read_async(f, offset, size, &tbl, nullptr);
++      if (rc > 0)
++        bl->claim_append(tbl);
++    } else {
++      rc = _read_async(f, offset, size, bl, iofinish.get());
++    }
+ 
+     if (onfinish) {
+       // handle non-blocking caller (onfinish != nullptr), we can now safely
+@@ -11190,12 +11204,15 @@ retry:
+       }
+ 
+       // eof?  short read.
+-      if ((uint64_t)offset < in->size)
++      if ((uint64_t)offset < in->size) {
++	rc_retry += rc;
+ 	goto retry;
++      }
+     }
+   }
+ 
+ success:
++  rc += rc_retry;  // the bytes in *bl, from all passes
+   ceph_assert(rc >= 0);
+   update_read_io_size(bl->length());
+   if (movepos) {

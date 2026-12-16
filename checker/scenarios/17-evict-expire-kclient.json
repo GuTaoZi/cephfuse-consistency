@@ -1,0 +1,29 @@
+{
+  "name": "17-evict-expire-kclient",
+  "description": "as 09, but the evicted writer is the Linux kernel client",
+  "harness": "zombie",
+  "args": {
+    "mode": "expire",
+    "session-timeout": 30,
+    "session-autoclose": 30,
+    "blocklist-expire": 60,
+    "kernel-clients": "client2"
+  },
+  "repeat": 1,
+  "expect": {
+    "holds": [
+      "L",
+      "F",
+      "P4"
+    ]
+  },
+  "xfail": [
+    {
+      "images": [
+        "*"
+      ],
+      "reason": "kernel client: libceph never reads the OSD map blocklist, so the evicted client writes back dirty pages after the entry expires; needs a kernel change (result 3 analysis, K1)"
+    }
+  ],
+  "note": "v19.2.7 fails L (regression case 'result3 kernel client'); v19.2.7-fence still fails F (2026-11-29): the stale data is written back by a new request after the entry expired, which the OSD half of the fence cannot tell from a fresh one"
+}

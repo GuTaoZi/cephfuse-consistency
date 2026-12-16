@@ -1,0 +1,399 @@
+--- a/src/client/CMakeLists.txt
++++ b/src/client/CMakeLists.txt
+@@ -2,6 +2,7 @@
+   Client.cc
+   Dentry.cc
+   Fh.cc
++  HistoryRecorder.cc
+   Inode.cc
+   MetaRequest.cc
+   ClientSnapRealm.cc
+--- a/src/common/options/mds-client.yaml.in
++++ b/src/common/options/mds-client.yaml.in
+@@ -53,6 +53,29 @@
+   services:
+   - mds_client
+   with_legacy: true
++- name: client_history_file
++  type: str
++  level: dev
++  desc: file to record a timed history of reads and writes in, for consistency checking
++  long_desc: When set, the client appends one JSON line per open, create, read, write,
++    flush, fsync and release that it serves through the low-level API (ceph-fuse,
++    libcephfs ll_* callers), with its start and end time, its result and a digest of
++    each block read or written. checker/fscheck checks such histories. Unlike
++    client_trace, it records times and data, not just calls. Reads served from the
++    kernel page cache do not reach the client and are not recorded.
++  services:
++  - mds_client
++  flags:
++  - startup
++- name: client_history_block_size
++  type: uint
++  level: dev
++  desc: size of the blocks whose digests client_history_file records
++  default: 4096
++  services:
++  - mds_client
++  flags:
++  - startup
+ - name: client_readahead_min
+   type: size
+   level: advanced
+--- a/src/client/Client.h
++++ b/src/client/Client.h
+@@ -67,6 +67,8 @@
+ struct InodeStat;
+ 
+ class Filer;
++#include "HistoryRecorder.h"
++
+ class Objecter;
+ class WritebackHandler;
+ 
+@@ -1214,6 +1216,8 @@
+   // global client lock
+   //  - protects Client and buffer cache both!
+   ceph::mutex client_lock = ceph::make_mutex("Client::client_lock");
++  // what callers saw, for consistency checking (client_history_file); null when off
++  std::unique_ptr<HistoryRecorder> history;
+ 
+   std::map<snapid_t, int> ll_snap_ref;
+ 
+--- a/src/client/Client.cc
++++ b/src/client/Client.cc
+@@ -625,6 +625,12 @@
+ 
+ void Client::_pre_init()
+ {
++  if (auto path = cct->_conf.get_val<std::string>("client_history_file"); !path.empty()) {
++    history = std::make_unique<HistoryRecorder>(
++      cct, path, cct->_conf.get_val<uint64_t>("client_history_block_size"));
++    if (!history->good())
++      lderr(cct) << "cannot write client_history_file " << path << dendl;
++  }
+   timer.init();
+ 
+   objecter_finisher.start();
+@@ -2135,6 +2141,8 @@
+ 
+     if (blocklisted) {
+       request->abort(-EBLOCKLISTED);
++      if (history)
++	history->event("refused");
+       break;
+     }
+ 
+@@ -3011,6 +3019,8 @@
+         });
+     lderr(cct) << "I was blocklisted at osd epoch " << epoch << dendl;
+     blocklisted = true;
++    if (history)
++      history->event("blocklisted");
+ 
+     _abort_mds_sessions(-EBLOCKLISTED);
+ 
+@@ -15794,6 +15804,7 @@
+ 
+   std::scoped_lock lock(client_lock);
+ 
++  auto t0 = HistoryRecorder::now();
+   int r;
+   if (should_check_perms()) {
+     r = may_open(in, flags, perms);
+@@ -15805,6 +15816,8 @@
+ 
+  out:
+   Fh *fhptr = fhp ? *fhp : NULL;
++  if (history)
++    history->open("open", fhptr, in->ino, flags, t0, HistoryRecorder::now(), r);
+   if (fhptr) {
+     ll_unclosed_fh_set.insert(fhptr);
+   }
+@@ -15914,9 +15927,13 @@
+ 
+   std::scoped_lock lock(client_lock);
+   InodeRef in;
++  auto t0 = HistoryRecorder::now();
+ 
+   int r = _ll_create(parent, name, mode, flags, &in, CEPH_STAT_CAP_INODE_ALL,
+ 		      fhp, perms);
++  if (history && r >= 0)
++    history->open("create", fhp ? *fhp : nullptr, in->ino, flags, t0,
++		  HistoryRecorder::now(), r);
+   if (r >= 0) {
+     ceph_assert(in);
+ 
+@@ -16000,7 +16017,11 @@
+   tout(cct) << off << std::endl;
+   tout(cct) << len << std::endl;
+ 
++  auto t0 = HistoryRecorder::now();
+   int r = _read(fh, off, len, bl);
++  if (history)
++    history->read(fh, fh->inode->ino, fh->inode->size, off, len, *bl, t0,
++		  HistoryRecorder::now(), r);
+   ldout(cct, 3) << "ll_read " << fh << " " << off << "~" << len << " = " << r
+ 		<< dendl;
+   return r;
+@@ -16148,7 +16169,11 @@
+ 
+   bufferlist bl;
+   bl.append(data, len);
++  std::string digests = history ? history->write_digests(off, data, len) : std::string();
++  auto t0 = HistoryRecorder::now();
+   int r = _write(fh, off, len, std::move(bl));
++  if (history)
++    history->write(fh, fh->inode->ino, off, len, digests, t0, HistoryRecorder::now(), r);
+   ldout(cct, 3) << "ll_write " << fh << " " << off << "~" << len << " = " << r
+ 		<< dendl;
+   return r;
+@@ -16263,7 +16288,11 @@
+   tout(cct) << (uintptr_t)fh << std::endl;
+ 
+   std::scoped_lock lock(client_lock);
+-  return _flush(fh);
++  auto t0 = HistoryRecorder::now();
++  int r = _flush(fh);
++  if (history)
++    history->sync("flush", fh, fh->inode->ino, t0, HistoryRecorder::now(), r);
++  return r;
+ }
+ 
+ int Client::ll_fsync(Fh *fh, bool syncdataonly)
+@@ -16277,7 +16306,10 @@
+   tout(cct) << (uintptr_t)fh << std::endl;
+ 
+   std::scoped_lock lock(client_lock);
++  auto t0 = HistoryRecorder::now();
+   int r = _fsync(fh, syncdataonly);
++  if (history)
++    history->sync("fsync", fh, fh->inode->ino, t0, HistoryRecorder::now(), r);
+   if (r) {
+     // If we're returning an error, clear it from the FH
+     fh->take_async_err();
+@@ -16515,6 +16547,9 @@
+ 
+   if (ll_unclosed_fh_set.count(fh))
+     ll_unclosed_fh_set.erase(fh);
++  if (history)
++    history->sync("release", fh, fh->inode->ino, HistoryRecorder::now(),
++		  HistoryRecorder::now(), 0);
+   return _release_fh(fh);
+ }
+ 
+--- /dev/null
++++ b/src/client/HistoryRecorder.h
+@@ -0,0 +1,59 @@
++// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
++// vim: ts=8 sw=2 smarttab
++#ifndef CEPH_CLIENT_HISTORYRECORDER_H
++#define CEPH_CLIENT_HISTORYRECORDER_H
++
++#include <fstream>
++#include <string>
++
++#include "common/ceph_mutex.h"
++#include "common/ceph_time.h"
++#include "include/buffer.h"
++#include "include/fs_types.h"
++
++class CephContext;
++
++/*
++ * An optional record of what the callers of the low-level API saw (ceph-fuse, and
++ * libcephfs ll_* users): one JSON line per open, create, read, write, flush, fsync
++ * and release, with its start and end time, its result, and a digest of each block
++ * it read or wrote whole. checker/fscheck turns these records into a history and
++ * checks it for consistency (format "fscheck-ceph-trace/1").
++ *
++ * Reads served from the kernel page cache never reach the client and are not
++ * recorded; with fuse_disable_pagecache, or through libcephfs, every read is.
++ */
++class HistoryRecorder {
++public:
++  HistoryRecorder(CephContext *cct, const std::string& path, uint64_t block_size);
++
++  bool good() const { return out.good(); }
++  static ceph::real_time now() { return ceph::real_clock::now(); }
++
++  // the digests of the blocks that a write of [off, off + len) covers whole
++  std::string write_digests(uint64_t off, const char *data, uint64_t len) const;
++
++  void open(const char *op, const void *fh, inodeno_t ino, int flags,
++	    ceph::real_time t0, ceph::real_time t1, int r);
++  void write(const void *fh, inodeno_t ino, uint64_t off, uint64_t len,
++	     const std::string& digests, ceph::real_time t0, ceph::real_time t1, int r);
++  // size: the file size as this client knew it when the read returned
++  void read(const void *fh, inodeno_t ino, uint64_t size, uint64_t off, uint64_t len,
++	    const ceph::bufferlist& data, ceph::real_time t0, ceph::real_time t1, int r);
++  void sync(const char *op, const void *fh, inodeno_t ino,
++	    ceph::real_time t0, ceph::real_time t1, int r);
++  // what happened outside a call: the client noticed it was blocklisted ("blocklisted"), or
++  // refused a metadata request because of it ("refused", the error the caller then gets)
++  void event(const char *what);
++
++private:
++  std::string digest(const char *p, uint64_t n) const;
++  std::string head(const char *op, const void *fh, inodeno_t ino) const;
++  void emit(const std::string& line);
++
++  const uint64_t block;
++  ceph::mutex lock = ceph::make_mutex("HistoryRecorder::lock");
++  std::ofstream out;
++};
++
++#endif
+--- /dev/null
++++ b/src/client/HistoryRecorder.cc
+@@ -0,0 +1,150 @@
++// -*- mode:C++; tab-width:8; c-basic-offset:2; indent-tabs-mode:t -*-
++// vim: ts=8 sw=2 smarttab
++#include "HistoryRecorder.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <sstream>
++#include <unistd.h>
++
++#include "common/ceph_context.h"
++#include "common/config.h"
++#include "include/crc32c.h"
++
++namespace {
++int64_t ns(ceph::real_time t)
++{
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count();
++}
++
++std::string hex(uint64_t v)
++{
++  char b[24];
++  snprintf(b, sizeof(b), "\"0x%llx\"", (unsigned long long)v);
++  return b;
++}
++} // anonymous namespace
++
++HistoryRecorder::HistoryRecorder(CephContext *cct, const std::string& path, uint64_t block_size)
++  : block(std::max<uint64_t>(block_size, 1)), out(path, std::ios::app)
++{
++  std::ostringstream h;
++  h << "{\"type\":\"trace\",\"format\":\"fscheck-ceph-trace/1\",\"name\":\""
++    << cct->_conf->name << "\",\"pid\":" << getpid() << ",\"block\":" << block
++    << ",\"t\":" << ns(now()) << "}";
++  emit(h.str());
++}
++
++std::string HistoryRecorder::digest(const char *p, uint64_t n) const
++{
++  // zeros get a name of their own: they are what a hole, or a page padded past the
++  // end of the file, reads as
++  if (std::all_of(p, p + n, [](char c) { return c == 0; }))
++    return "\"z\"";
++  auto u = reinterpret_cast<const unsigned char*>(p);
++  uint64_t d = (uint64_t)ceph_crc32c(0x9747b28c, u, n) << 32 | ceph_crc32c(0x1b873593, u, n);
++  char b[24];
++  snprintf(b, sizeof(b), "\"%016llx\"", (unsigned long long)d);
++  return b;
++}
++
++std::string HistoryRecorder::head(const char *op, const void *fh, inodeno_t ino) const
++{
++  return std::string("{\"op\":\"") + op + "\",\"fh\":" + hex((uintptr_t)fh) +
++    ",\"ino\":" + hex(ino.val);
++}
++
++std::string HistoryRecorder::write_digests(uint64_t off, const char *data, uint64_t len) const
++{
++  // [block index, digest] per block; a block the write covers only in part gets
++  // null, since its new contents depend on what was there before
++  std::string s = "[";
++  for (uint64_t i = off / block; i * block < off + len; ++i) {
++    uint64_t b0 = i * block, b1 = b0 + block;
++    if (s.size() > 1)
++      s += ",";
++    s += "[" + std::to_string(i) + "," +
++      (b0 >= off && b1 <= off + len ? digest(data + (b0 - off), block) : "null") + "]";
++  }
++  return s + "]";
++}
++
++void HistoryRecorder::open(const char *op, const void *fh, inodeno_t ino, int flags,
++			   ceph::real_time t0, ceph::real_time t1, int r)
++{
++  std::ostringstream l;
++  l << head(op, fh, ino) << ",\"flags\":" << flags << ",\"t0\":" << ns(t0)
++    << ",\"t1\":" << ns(t1) << ",\"r\":" << r << "}";
++  emit(l.str());
++}
++
++void HistoryRecorder::write(const void *fh, inodeno_t ino, uint64_t off, uint64_t len,
++			    const std::string& digests, ceph::real_time t0,
++			    ceph::real_time t1, int r)
++{
++  std::ostringstream l;
++  l << head("write", fh, ino) << ",\"off\":" << off << ",\"len\":" << len
++    << ",\"t0\":" << ns(t0) << ",\"t1\":" << ns(t1) << ",\"r\":" << r
++    << ",\"blocks\":" << digests << "}";
++  emit(l.str());
++}
++
++void HistoryRecorder::read(const void *fh, inodeno_t ino, uint64_t size, uint64_t off,
++			   uint64_t len, const ceph::bufferlist& data, ceph::real_time t0,
++			   ceph::real_time t1, int r)
++{
++  // per block asked for whole: its digest; "short:<n>" when the end of the data cuts it after
++  // n bytes; past the end of the data, "eof" if the block is past the end of the file too,
++  // else "gap" (a short read inside the file: the caller asks again for the rest). The data
++  // is the whole buffer, not r bytes of it: ceph-fuse replies with all of it.
++  std::string s = "[";
++  if (r >= 0) {
++    ceph::bufferlist copy = data;	// c_str() may rebuild the buffers; keep the caller's
++    uint64_t got = copy.length();
++    const char *p = got ? copy.c_str() : nullptr;
++    for (uint64_t i = off / block; i * block < off + len; ++i) {
++      uint64_t b0 = i * block, b1 = b0 + block;
++      if (s.size() > 1)
++	s += ",";
++      s += "[" + std::to_string(i) + ",";
++      if (b0 < off || b1 > off + len)
++	s += "null";
++      else if (b1 <= off + got)
++	s += digest(p + (b0 - off), block);
++      else if (b0 >= off + got)
++	s += b0 >= size ? "\"eof\"" : "\"gap\"";
++      else
++	s += "\"short:" + std::to_string(off + got - b0) + "\"";
++      s += "]";
++    }
++  }
++  std::ostringstream l;
++  l << head("read", fh, ino) << ",\"off\":" << off << ",\"len\":" << len
++    << ",\"size\":" << size << ",\"t0\":" << ns(t0) << ",\"t1\":" << ns(t1)
++    << ",\"r\":" << r << ",\"blocks\":" << s << "]}";
++  emit(l.str());
++}
++
++void HistoryRecorder::sync(const char *op, const void *fh, inodeno_t ino,
++			   ceph::real_time t0, ceph::real_time t1, int r)
++{
++  std::ostringstream l;
++  l << head(op, fh, ino) << ",\"t0\":" << ns(t0) << ",\"t1\":" << ns(t1)
++    << ",\"r\":" << r << "}";
++  emit(l.str());
++}
++
++void HistoryRecorder::event(const char *what)
++{
++  std::ostringstream l;
++  l << "{\"op\":\"" << what << "\",\"t\":" << ns(now()) << "}";
++  emit(l.str());
++}
++
++void HistoryRecorder::emit(const std::string& line)
++{
++  std::scoped_lock l(lock);
++  out << line << '\n';
++  out.flush();	// a client that is killed keeps its record up to its last call
++}

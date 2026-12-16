@@ -1,0 +1,41 @@
+{
+  "name": "19-append-hold-open-cache-requires-fc",
+  "description": "as 18, with fuse_cache_requires_fc: readers without Fc open the file with direct I/O",
+  "harness": "run_trial",
+  "args": {
+    "fault": "none",
+    "duration": 60,
+    "writer-mode": "append",
+    "writer-hold-open": true,
+    "blocks": 1,
+    "writer-interval": 0.02,
+    "paths": "fd,reopen",
+    "no-create": true,
+    "extra-fuse-args": "--fuse_cache_requires_fc=true"
+  },
+  "repeat": 2,
+  "expect": {
+    "holds": [
+      "P1",
+      "phantom-zero-tail",
+      "unknown-version"
+    ],
+    "max_window_s": 1.0
+  },
+  "only_on": [
+    "v19.2.7-fix*",
+    "v19.2.7-all"
+  ],
+  "known": [
+    {
+      "images": [
+        "v19.2.7-all"
+      ],
+      "allow": [
+        "P1"
+      ],
+      "reason": "regression from the option: reads with direct I/O follow ceph-fuse's own size, which two threads of one client can see out of order (1 read in ~4100 per run goes back one version; P3 0.05% -> 0.29%)"
+    }
+  ],
+  "note": "with a writer that keeps the file open, 18 shows no zero tails on v19.2.7-all even without the option; the option only adds P1 and P3 violations"
+}

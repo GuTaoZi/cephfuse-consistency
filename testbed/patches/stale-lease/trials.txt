@@ -1,0 +1,12 @@
+sp-P2-b-r1 v19.2.7-patched2 rc=0 dir=sp-P2-b-r1-20261118-170342 args: --fault partition --target client2 --scope all --fault-at 15 --fault-dur 45 --tail 30
+sp-P2-b-r2 v19.2.7-patched2 rc=0 dir=sp-P2-b-r2-20261118-170709 args: --fault partition --target client2 --scope all --fault-at 15 --fault-dur 45 --tail 30
+sp-P2-d-r1 v19.2.7-patched2 rc=0 dir=sp-P2-d-r1-20261118-170931 args: --fault partition --target client2 --scope mds --fault-at 15 --fault-dur 45 --tail 30
+sp-P2-d-r2 v19.2.7-patched2 rc=0 dir=sp-P2-d-r2-20261118-171155 args: --fault partition --target client2 --scope mds --fault-at 15 --fault-dur 45 --tail 30
+sp-P2-a-r1 v19.2.7-patched2 rc=0 dir=sp-P2-a-r1-20261118-171417 args: --fault partition --target client2 --scope all --fault-at 15 --fault-dur 20 --tail 30
+sp-P2-f-r1 v19.2.7-patched2 rc=0 dir=sp-P2-f-r1-20261118-171615 args: --fault pause --target client2 --fault-at 15 --fault-dur 20 --tail 30
+sp-P2-n-r1 v19.2.7-patched2 rc=0 dir=sp-P2-n-r1-20261118-171813 args: --fault none --duration 60
+sp-P2-n-r2 v19.2.7-patched2 rc=0 dir=sp-P2-n-r2-20261118-172008 args: --fault none --duration 60
+sp-P1ctl-b-r1 v19.2.7-patched rc=0 dir=sp-P1ctl-b-r1-20261118-172330 args: --fault partition --target client2 --scope all --fault-at 15 --fault-dur 45 --tail 30
+sp-P1ctl-d-r1 v19.2.7-patched rc=0 dir=sp-P1ctl-d-r1-20261118-172522 args: --fault partition --target client2 --scope mds --fault-at 15 --fault-dur 45 --tail 30
+sp-P1ctl-n-r1 v19.2.7-patched rc=0 dir=sp-P1ctl-n-r1-20261118-172747 args: --fault none --duration 60
+sp-P1ctl-n-r2 v19.2.7-patched rc=0 dir=sp-P1ctl-n-r2-20261118-172940 args: --fault none --duration 60
