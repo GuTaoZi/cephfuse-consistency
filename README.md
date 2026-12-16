@@ -1,8 +1,14 @@
 # Measuring client-observable consistency of ceph-fuse
 
-Code, patches and recorded data for the CS7610 project report *Measuring Client-Observable
-Consistency of Distributed Userspace File Systems* (Sooyoung Lim and Site Fan, Northeastern
-University, Fall 2026).
+> **Report:** [`CS7610_Final_Report.pdf`](CS7610_Final_Report.pdf), in the root of this repository.
+>
+> **Code repository:** <https://github.com/GuTaoZi/cephfuse-consistency>. If you received these
+> files as an upload rather than through GitHub, they are the same as that repository's `main` branch.
+
+Code, patches and recorded data for the CS7610 (Foundations of Distributed Systems) final project
+report *Measuring Client-Observable Consistency of Distributed Userspace File Systems* (Sooyoung Lim
+and Site Fan, Northeastern University, Fall 2026). Every result in the report can be traced to a
+command, scenario, patch or recorded run here; see [Reproducing the report](#reproducing-the-report).
 
 CephFS documents strong cache coherency across clients, but its FUSE client, ceph-fuse, sits behind
 the kernel's page cache, which answers read hits without any capability check. We turn CephFS's
@@ -30,6 +36,7 @@ upstream.
 ## Repository layout
 
 ```
+CS7610_Final_Report.pdf  the report
 checker/                 fscheck: the checker (Python 3.9+, standard library only)
   fscheck/               decision procedures, scenario runner, testbed adapter, recorder reader
   tests/                 unit, soundness, completeness and metamorphic tests
